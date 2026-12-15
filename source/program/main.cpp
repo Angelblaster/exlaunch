@@ -228,7 +228,10 @@ namespace dsts {
     }
 
     void WriteRaw(const char* data, size_t len) {
+        /* Sleep while waiting: a higher-priority thread spinning here could
+           otherwise starve a lower-priority holder on the same core forever. */
         while (g_LogLock.test_and_set(std::memory_order_acquire)) {
+            svcSleepThread(100000); /* 0.1 ms */
         }
 
         do {
@@ -546,37 +549,35 @@ namespace dsts {
         return static_cast<unsigned long>(addr - exl::util::modules::GetTargetStart());
     }
 
-    /* (kind, caller, a, b) combinations already logged. */
-    struct SeenCall {
-        int kind;
-        uintptr_t caller;
-        s32 a;
-        s32 b;
-    };
-    constexpr int kSeenMax = 128;
-    SeenCall g_Seen[kSeenMax];
-    int g_SeenCount = 0;
-    std::atomic_flag g_SeenLock;
+    /* (kind, caller, a, b) combinations already logged: a lock-free hash set,
+       so hooks on any thread can check it without waiting on each other. */
+    constexpr u32 kSeenSlots = 1024;            /* power of two */
+    constexpr u32 kSeenLimit = kSeenSlots * 3 / 4;
+    std::atomic<u64> g_Seen[kSeenSlots];
+    std::atomic<u32> g_SeenCount;
 
-    bool FirstTime(int kind, uintptr_t caller, s32 a, s32 b) {
-        while (g_SeenLock.test_and_set(std::memory_order_acquire)) {
-        }
-        bool first = true;
-        for (int i = 0; i < g_SeenCount; i++) {
-            const SeenCall& s = g_Seen[i];
-            if (s.kind == kind && s.caller == caller && s.a == a && s.b == b) {
-                first = false;
-                break;
+    bool FirstTime(u32 kind, uintptr_t caller, s32 a, s32 b) {
+        /* caller: 40 bits of address (user space is 39 bits), then 8+8+8 bits. */
+        const u64 key = (static_cast<u64>(caller & 0xFFFFFFFFFFull) << 24) | (static_cast<u64>(kind & 0xFF) << 16) |
+                        (static_cast<u64>(static_cast<u32>(a) & 0xFF) << 8) | static_cast<u64>(static_cast<u32>(b) & 0xFF);
+        u64 h = key * 0x9E3779B97F4A7C15ull;
+        u32 i = static_cast<u32>(h >> 54) & (kSeenSlots - 1);
+        for (u32 probe = 0; probe < kSeenSlots; probe++, i = (i + 1) & (kSeenSlots - 1)) {
+            u64 cur = g_Seen[i].load(std::memory_order_acquire);
+            if (cur == key)
+                return false;
+            if (cur == 0) {
+                if (g_SeenCount.load(std::memory_order_relaxed) >= kSeenLimit)
+                    return false; /* enough: stop logging new callers */
+                if (g_Seen[i].compare_exchange_strong(cur, key, std::memory_order_acq_rel)) {
+                    g_SeenCount.fetch_add(1, std::memory_order_relaxed);
+                    return true;
+                }
+                if (cur == key) /* another thread inserted the same key */
+                    return false;
             }
         }
-        if (first) {
-            if (g_SeenCount < kSeenMax)
-                g_Seen[g_SeenCount++] = { kind, caller, a, b };
-            else
-                first = false; /* table full: stop logging */
-        }
-        g_SeenLock.clear(std::memory_order_release);
-        return first;
+        return false;
     }
 
     /* ------------------------------------------------------------------ */
@@ -791,9 +792,10 @@ HOOK_DEFINE_TRAMPOLINE(PartyEntryAtHook) {
     static void* Callback(void* party, s32 index) {
         const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
         void* entry = Orig(party, index);
-        if (index >= 3 && dsts::AnyPromoted() && dsts::FirstTime(2, caller, index, entry != nullptr ? 1 : 0)) {
-            dsts::LogLine("[%lu ms] diag Party::EntryAt(%d) -> %p, caller main+0x%lx",
-                          static_cast<unsigned long>(dsts::NowMs()), static_cast<int>(index), entry, dsts::MainOffset(caller));
+        /* Party indexes only (3..7): the same accessor also serves longer lists. */
+        if (index >= 3 && index <= 7 && dsts::AnyPromoted() && dsts::FirstTime(2, caller, index, entry != nullptr ? 1 : 0)) {
+            dsts::LogLine("[%lu ms] diag Party::EntryAt(%p, %d) -> %p, caller main+0x%lx",
+                          static_cast<unsigned long>(dsts::NowMs()), party, static_cast<int>(index), entry, dsts::MainOffset(caller));
         }
         return entry;
     }
@@ -803,9 +805,10 @@ HOOK_DEFINE_TRAMPOLINE(PartyMemberAtHook) {
     static void* Callback(void* party, s32 index) {
         const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
         void* entry = Orig(party, index);
-        if (index >= 3 && dsts::AnyPromoted() && dsts::FirstTime(3, caller, index, entry != nullptr ? 1 : 0)) {
-            dsts::LogLine("[%lu ms] diag Party::MemberAt(%d) -> %p, caller main+0x%lx",
-                          static_cast<unsigned long>(dsts::NowMs()), static_cast<int>(index), entry, dsts::MainOffset(caller));
+        /* Party indexes only (3..7): the same accessor also serves longer lists. */
+        if (index >= 3 && index <= 7 && dsts::AnyPromoted() && dsts::FirstTime(3, caller, index, entry != nullptr ? 1 : 0)) {
+            dsts::LogLine("[%lu ms] diag Party::MemberAt(%p, %d) -> %p, caller main+0x%lx",
+                          static_cast<unsigned long>(dsts::NowMs()), party, static_cast<int>(index), entry, dsts::MainOffset(caller));
         }
         return entry;
     }
