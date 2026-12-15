@@ -8,7 +8,7 @@
 
 /*
  * DSTS Six Battle - Nintendo Switch port
- * Test build v0.7
+ * Test build v0.8
  *
  * Target: Digimon Story Time Stranger (Switch) v262144
  *         main build ID 135C83CDEA06AEC2D858E1BC7D53D72F7257166C
@@ -58,6 +58,22 @@
  *       HUD, turn and AI callers keep the slot (their arrays cover slots 0..6,
  *       which enemy sides use in the base game). Diagnostics stay on.
  *
+ * v0.8 (final battle log + hardware): a story ally joining mid-battle is
+ *       placed by BattleArea::PlaceUnit (0x7d9fb0) into an active slot that
+ *       the base game always leaves empty (5th-7th). With promotion that slot
+ *       holds a promoted unit, so the game took its "replace" path: the old
+ *       unit was hidden and queued for deletion, and the newcomer inherited
+ *       its HP/SP ratio and panel number (ghost panel, unit gone, and the
+ *       promotion record pointing at freed memory). Now, before the game
+ *       places a unit over a promoted one, that unit goes back to its own
+ *       standby slot (taken off the field the way the game takes off a unit
+ *       it replaces, and marked off-field like the Change command does, so
+ *       its panel hides), and the game places the newcomer into an empty
+ *       slot exactly as in the base game. Promotion records now also check
+ *       uid and species, so a reused address is never taken for the old
+ *       unit. Every player-side placement is logged; the HUD dump is only
+ *       written when it changes.
+ *
  * Everything is still written to sd:/dsts_six_battle_log.txt.
  */
 
@@ -69,7 +85,7 @@ namespace nn::fs {
 
 namespace dsts {
 
-    constexpr const char* kVersionText = "DSTS Six Battle test v0.7 (game v262144)";
+    constexpr const char* kVersionText = "DSTS Six Battle test v0.8 (game v262144)";
     constexpr const char* kLogPath = "sd:/dsts_six_battle_log.txt";
 
     namespace off {
@@ -90,6 +106,12 @@ namespace dsts {
         constexpr ptrdiff_t PartyEntryAt        = 0x507a3c; /* Entry* Party::EntryAt(Party*, int) */
         constexpr ptrdiff_t PartyMemberAt       = 0x50c658; /* Entry* Party::MemberAt(Party*, int) */
         constexpr ptrdiff_t InfoScreenSlotRet   = 0x80a7a8; /* battle info screen: return from GetSlotIndex */
+        constexpr ptrdiff_t BattleAreaPlaceUnit = 0x7d9fb0; /* void BattleArea::PlaceUnit(BattleArea*, const PlaceRequest*) */
+        constexpr ptrdiff_t UnitLeaveBattle     = 0x5687e0; /* battle notification for a unit leaving the field */
+        constexpr ptrdiff_t UnitActor           = 0x5d93c4; /* Actor* Unit::GetActor(Unit*) */
+        constexpr ptrdiff_t ActorStop           = 0x5ad59c; /* void Actor::Stop(Actor*) */
+        constexpr ptrdiff_t ActorSetVisible     = 0x5ad28c; /* void Actor::SetVisible(Actor*, bool) */
+        constexpr ptrdiff_t UnitSetOffField     = 0x5defe4; /* Unit+0xcf8 = 3 (the HUD update then hides its panel) */
         constexpr ptrdiff_t PanelSlotLimit      = 0x1b65e8; /* Hud::SetPanelSlot: cmp w2, #3 */
     }
 
@@ -108,6 +130,14 @@ namespace dsts {
     constexpr size_t kUnitSpecies  = 0xd8;
     constexpr size_t kUnitUid      = 0xdc;
     constexpr size_t kUnitKind     = 0xe8;  /* 1 = Digimon, 2 = agent */
+    constexpr size_t kUnitPanel    = 0xcfc; /* party panel number */
+
+    /* BattleArea::PlaceUnit request */
+    constexpr size_t kReqType    = 0x0;  /* 1 active, 2 standby, 3 special, 4 fixed unit */
+    constexpr size_t kReqIndex   = 0x4;
+    constexpr size_t kReqUnit    = 0x8;
+    constexpr size_t kReqInherit = 0x40; /* new unit takes HP/SP ratio, status and panel number of the one it replaces */
+    constexpr size_t kReqKeepOld = 0x41; /* replaced unit kept in a list instead of being deleted */
 
     /* Battle start info (Game+0x80) */
     constexpr size_t kGameBattleInfo   = 0x80;
@@ -190,6 +220,23 @@ namespace dsts {
         { 0x50c658, 0x37f80161 }, /* Party::MemberAt: tbnz w1, #31 */
         { 0x80a7a4, 0x97f73b14 }, /* battle info screen: bl GetSlotIndex */
         { 0x80a7c0, 0x97f3f49f }, /* battle info screen: bl Party::EntryAt(party, slot) */
+        { 0x7d9fb0, 0xfc190fe8 }, /* PlaceUnit: str d8, [sp, #-0x70]! */
+        { 0x7da03c, 0xb9400688 }, /* PlaceUnit type 1: ldr w8, [x20, #4] */
+        { 0x7da04c, 0x91042119 }, /* PlaceUnit type 1: add x25, x8, #0x108 (active) */
+        { 0x7da06c, 0x91050119 }, /* PlaceUnit type 2: add x25, x8, #0x140 (standby) */
+        { 0x7da104, 0x39410288 }, /* PlaceUnit: ldrb w8, [x20, #0x40] (inherit) */
+        { 0x7da170, 0xb94cfea9 }, /* PlaceUnit: ldr w9, [x21, #0xcfc] (panel number) */
+        { 0x7da19c, 0x97f63991 }, /* PlaceUnit: bl UnitLeaveBattle(old) */
+        { 0x7da1a4, 0x97f7fc88 }, /* PlaceUnit: bl Unit::GetActor(old) */
+        { 0x7da1a8, 0x97f74cfd }, /* PlaceUnit: bl Actor::Stop */
+        { 0x7da1b8, 0x97f74c35 }, /* PlaceUnit: bl Actor::SetVisible(actor, false) */
+        { 0x7da384, 0xf9400688 }, /* PlaceUnit: ldr x8, [x20, #8] (new unit) */
+        { 0x5687e0, 0xa9be7bfd }, /* UnitLeaveBattle */
+        { 0x5d93c4, 0x5292ef08 }, /* Unit::GetActor: mov w8, #0x9778 */
+        { 0x5ad59c, 0xa9ba7bfd }, /* Actor::Stop */
+        { 0x5ad28c, 0xf94f8400 }, /* Actor::SetVisible: ldr x0, [x0, #0x1f08] */
+        { 0x5defe4, 0x52800068 }, /* Unit::SetOffField: mov w8, #3 */
+        { 0x5defe8, 0xb90cf808 }, /* Unit::SetOffField: str w8, [x0, #0xcf8] */
         { 0x1b65e0, 0x7100143f }, /* Hud::SetPanelSlot: cmp w1, #5 */
         { 0x1b65e8, kCmpW2_3 },   /* Hud::SetPanelSlot: cmp w2, #3 */
         { 0x1b639c, kCmpW8_2 }, { 0x1b63a8, kCmpW8_2 }, { 0x1b63b4, kCmpW8_2 }, { 0x1b63c0, kCmpW8_2 },
@@ -507,6 +554,16 @@ namespace dsts {
         return moved;
     }
 
+    bool SameIdentity(const void* unit, const Promotion& p) {
+        return Read<s32>(unit, kUnitKind) == 1 && Read<u32>(unit, kUnitUid) == p.uid && Read<u32>(unit, kUnitSpecies) == p.species;
+    }
+
+    /* The promoted unit itself: same address and same identity. The address
+       alone is not enough once the game has deleted the unit and reused it. */
+    bool IsPromotedUnit(const void* unit, const Promotion& p) {
+        return unit != nullptr && p.unit != nullptr && unit == p.unit && SameIdentity(unit, p);
+    }
+
     /* Finds the unit of party index 3 + k among the current player active slots. */
     void* FindPromotedUnit(int k) {
         const Promotion& p = g_Promoted[k];
@@ -518,10 +575,9 @@ namespace dsts {
             void* unit = getActive(j);
             if (unit == nullptr)
                 continue;
-            if (unit == p.unit)
+            if (IsPromotedUnit(unit, p))
                 return unit;
-            if (byIdentity == nullptr && Read<s32>(unit, kUnitKind) == 1 && Read<u32>(unit, kUnitUid) == p.uid &&
-                Read<u32>(unit, kUnitSpecies) == p.species)
+            if (byIdentity == nullptr && SameIdentity(unit, p))
                 byIdentity = unit;
         }
         return byIdentity;
@@ -537,7 +593,7 @@ namespace dsts {
         if (unit == nullptr)
             return -1;
         for (int k = 0; k < kReserveSlots; k++) {
-            if (g_Promoted[k].unit == unit)
+            if (IsPromotedUnit(unit, g_Promoted[k]))
                 return k;
         }
         return -1;
@@ -590,6 +646,58 @@ namespace dsts {
             }
         }
         return false;
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Story units placed over promoted units (v0.8)                       */
+    /* ------------------------------------------------------------------ */
+
+    void AddUnitBrief(char* buf, size_t size, void* unit) {
+        if (unit == nullptr) {
+            std::snprintf(buf, size, "null");
+            return;
+        }
+        std::snprintf(buf, size, "%p(sp=%x uid=%08x kind=%d panel=%d)", unit, static_cast<unsigned>(Read<u32>(unit, kUnitSpecies)),
+                      static_cast<unsigned>(Read<u32>(unit, kUnitUid)), static_cast<int>(Read<s32>(unit, kUnitKind)),
+                      static_cast<int>(Read<s32>(unit, kUnitPanel)));
+    }
+
+    void* PlaceTarget(void* area, s32 type, s32 index) {
+        switch (type) {
+            case 1: return index >= 0 && index < kActiveSlots ? ActiveSlot(area, index) : nullptr;
+            case 2: return index >= 0 && index < kReserveSlots ? ReserveSlot(area, index) : nullptr;
+            case 3: return index >= 0 && index < 4 ? Read<void*>(area, kAreaSpecial + static_cast<size_t>(index) * 8) : nullptr;
+            default: return nullptr;
+        }
+    }
+
+    /* Undo the promotion of party index 3 + k, which sits in active[slot]:
+       back to its own standby slot, off the field. Returns false if that
+       standby slot now holds another valid unit. */
+    bool ReturnToStandby(void* area, int slot, int k, LogBuilder& log) {
+        void* unit = ActiveSlot(area, slot);
+        void* home = ReserveSlot(area, k);
+        if (home != nullptr && UnitIsValid(home))
+            return false;
+
+        /* Off the field the way PlaceUnit takes off a unit it replaces
+           (0x7da198-0x7da1b8)... */
+        GameFn<void (*)(void*)>(off::UnitLeaveBattle)(unit);
+        auto getActor = GameFn<void* (*)(void*)>(off::UnitActor);
+        if (void* actor = getActor(unit); actor != nullptr)
+            GameFn<void (*)(void*)>(off::ActorStop)(actor);
+        if (void* actor = getActor(unit); actor != nullptr)
+            GameFn<void (*)(void*, bool)>(off::ActorSetVisible)(actor, false);
+        /* ...and marked off the field like the Change command does (0x597494),
+           so its own HUD update hides its panel. */
+        GameFn<void (*)(void*)>(off::UnitSetOffField)(unit);
+
+        /* Exactly what promotion swapped: whatever it displaced goes back too. */
+        Write<void*>(area, kAreaActive + static_cast<size_t>(slot) * 8, home);
+        Write<void*>(area, kAreaReserve + static_cast<size_t>(k) * 8, unit);
+        g_Promoted[k] = {};
+        log.Add("  -> party %d (%p) back to standby[%d], active[%d] is free for the game", 3 + k, unit, k, slot);
+        return true;
     }
 
     /* ------------------------------------------------------------------ */
@@ -745,8 +853,39 @@ HOOK_DEFINE_TRAMPOLINE(BattleAreaRefreshHook) {
     }
 };
 
+namespace dsts {
+    /* Last HUD state written to the log: the layout runs every turn, so only
+       changes are written. */
+    struct HudSnapshot {
+        s32 count;
+        u8 guest;
+        u8 used[kHudPartyPanels + 1];
+        s32 slot[kHudPartyPanels + 1];
+        s32 state[kHudPartyPanels + 1];
+    };
+    HudSnapshot g_LastHud = {};
+    bool g_LastHudValid = false;
+
+    bool HudChanged(void* hud, s32 count) {
+        HudSnapshot now = {};
+        now.count = count;
+        now.guest = Read<u8>(hud, kHudGuestFlag);
+        for (int i = 0; i <= kHudPartyPanels; i++) {
+            const u8* panel = HudPanel(hud, i);
+            now.used[i] = Read<u8>(panel, kPanelUsed);
+            now.slot[i] = Read<s32>(panel, kPanelSlot);
+            now.state[i] = Read<s32>(panel, kPanelState);
+        }
+        const bool changed = !g_LastHudValid || std::memcmp(&now, &g_LastHud, sizeof(now)) != 0;
+        g_LastHud = now;
+        g_LastHudValid = true;
+        return changed;
+    }
+}
+
 HOOK_DEFINE_TRAMPOLINE(HudLayoutPanelsHook) {
     static void Callback(void* hud, s32 count) {
+        const bool changed = dsts::HudChanged(hud, count);
         dsts::LogBuilder log;
         log.Add("== Hud::LayoutPanels: hud=%p count=%d guestFlag=%u", hud, static_cast<int>(count),
                 static_cast<unsigned>(dsts::Read<u8>(hud, dsts::kHudGuestFlag)));
@@ -764,11 +903,66 @@ HOOK_DEFINE_TRAMPOLINE(HudLayoutPanelsHook) {
                 dsts::ResetPanelOffsets(hud);
                 dsts::g_CustomLayoutActive = false;
             }
-            log.Flush();
+            if (changed)
+                log.Flush();
             Orig(hud, count);
             return;
         }
+        if (changed)
+            log.Flush();
+    }
+};
+
+/* Story units joining or leaving mid-battle (v0.8). */
+HOOK_DEFINE_TRAMPOLINE(BattleAreaPlaceUnitHook) {
+    static void Callback(void* area, void* req) {
+        if (dsts::Read<s32>(area, dsts::kAreaSide) != 0) {
+            Orig(area, req);
+            return;
+        }
+        const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+        const s32 type = dsts::Read<s32>(req, dsts::kReqType);
+        const s32 index = dsts::Read<s32>(req, dsts::kReqIndex);
+        void* incoming = dsts::Read<void*>(req, dsts::kReqUnit);
+        void* current = dsts::PlaceTarget(area, type, index);
+        const u8 inherit = dsts::Read<u8>(req, dsts::kReqInherit);
+
+        char newDesc[96];
+        char oldDesc[96];
+        dsts::AddUnitBrief(newDesc, sizeof(newDesc), incoming);
+        dsts::AddUnitBrief(oldDesc, sizeof(oldDesc), current);
+        dsts::LogBuilder log;
+        log.Add("[%lu ms] == place: type=%d index=%d new=%s old=%s inherit=%u keep=%u caller=main+0x%lx",
+                static_cast<unsigned long>(dsts::NowMs()), static_cast<int>(type), static_cast<int>(index), newDesc, oldDesc,
+                static_cast<unsigned>(inherit), static_cast<unsigned>(dsts::Read<u8>(req, dsts::kReqKeepOld)),
+                dsts::MainOffset(caller));
+
+        bool involved = false;
+        bool clearedInherit = false;
+        const int k = type == 1 ? dsts::PromotedIndexOf(current) : -1;
+        if (k >= 0 && incoming != current) {
+            involved = true;
+            if (!dsts::ReturnToStandby(area, index, k, log)) {
+                /* Its standby slot is taken: let the game replace it, but do not
+                   let the newcomer take over its HP ratio and party panel. */
+                if (inherit != 0) {
+                    dsts::Write<u8>(req, dsts::kReqInherit, 0);
+                    clearedInherit = true;
+                }
+                dsts::g_Promoted[k] = {};
+                log.Add("  -> standby[%d] is taken: the game replaces party %d (no inheritance)", k, 3 + k);
+            }
+        }
         log.Flush();
+
+        Orig(area, req);
+
+        if (clearedInherit)
+            dsts::Write<u8>(req, dsts::kReqInherit, inherit);
+        if (involved || (type == 1 && index >= 3)) {
+            dsts::AddArea(log, "after place", area);
+            log.Flush();
+        }
     }
 };
 
@@ -871,6 +1065,7 @@ extern "C" void exl_main(void* x0, void* x1) {
     BattleAreaRefreshHook::InstallAtOffset(dsts::off::BattleAreaRefresh);
     HudLayoutPanelsHook::InstallAtOffset(dsts::off::HudLayoutPanels);
     GetPlayerPartyUnitHook::InstallAtOffset(dsts::off::GetPlayerPartyUnit);
+    BattleAreaPlaceUnitHook::InstallAtOffset(dsts::off::BattleAreaPlaceUnit);
     GetSlotIndexHook::InstallAtOffset(dsts::off::UnitSlotIndex);
     PartyEntryAtHook::InstallAtOffset(dsts::off::PartyEntryAt);
     PartyMemberAtHook::InstallAtOffset(dsts::off::PartyMemberAt);
