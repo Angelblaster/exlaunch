@@ -8,7 +8,7 @@
 
 /*
  * DSTS Six Battle - Nintendo Switch port
- * Test build v0.8
+ * Test build v0.9
  *
  * Target: Digimon Story Time Stranger (Switch) v262144
  *         main build ID 135C83CDEA06AEC2D858E1BC7D53D72F7257166C
@@ -74,6 +74,16 @@
  *       unit. Every player-side placement is logged; the HUD dump is only
  *       written when it changes.
  *
+ * v0.9 (v0.8 final battle with Change): after a Change the game re-sorts the
+ *       saved party list so that each member's position matches its battle
+ *       slot (0x597cb0-0x597d18: slot = GetSlotIndex(unit), and if it differs
+ *       from the entry's position, Party::Swap(from, to) at 0x508210). For a
+ *       promoted unit the slot is one higher than its party position, so the
+ *       entries of party 4 and 5 were swapped (party 5 -> 6 is out of range and
+ *       ignored). Later Changes put it right again in that test, but without
+ *       one the standby order after the battle and the info screen would be
+ *       off. That caller now gets the party index too, like the info screen.
+ *
  * Everything is still written to sd:/dsts_six_battle_log.txt.
  */
 
@@ -85,7 +95,7 @@ namespace nn::fs {
 
 namespace dsts {
 
-    constexpr const char* kVersionText = "DSTS Six Battle test v0.8 (game v262144)";
+    constexpr const char* kVersionText = "DSTS Six Battle test v0.9 (game v262144)";
     constexpr const char* kLogPath = "sd:/dsts_six_battle_log.txt";
 
     namespace off {
@@ -106,6 +116,7 @@ namespace dsts {
         constexpr ptrdiff_t PartyEntryAt        = 0x507a3c; /* Entry* Party::EntryAt(Party*, int) */
         constexpr ptrdiff_t PartyMemberAt       = 0x50c658; /* Entry* Party::MemberAt(Party*, int) */
         constexpr ptrdiff_t InfoScreenSlotRet   = 0x80a7a8; /* battle info screen: return from GetSlotIndex */
+        constexpr ptrdiff_t PartySyncSlotRet    = 0x597d04; /* party list re-sort after Change: return from GetSlotIndex */
         constexpr ptrdiff_t BattleAreaPlaceUnit = 0x7d9fb0; /* void BattleArea::PlaceUnit(BattleArea*, const PlaceRequest*) */
         constexpr ptrdiff_t UnitLeaveBattle     = 0x5687e0; /* battle notification for a unit leaving the field */
         constexpr ptrdiff_t UnitActor           = 0x5d93c4; /* Actor* Unit::GetActor(Unit*) */
@@ -220,6 +231,10 @@ namespace dsts {
         { 0x50c658, 0x37f80161 }, /* Party::MemberAt: tbnz w1, #31 */
         { 0x80a7a4, 0x97f73b14 }, /* battle info screen: bl GetSlotIndex */
         { 0x80a7c0, 0x97f3f49f }, /* battle info screen: bl Party::EntryAt(party, slot) */
+        { 0x597cf8, 0xb9400515 }, /* party re-sort: ldr w21, [x8, #4] (entry position) */
+        { 0x597d00, 0x940105bd }, /* party re-sort: bl GetSlotIndex */
+        { 0x597d04, 0x6b0002bf }, /* party re-sort: cmp w21, w0 */
+        { 0x597d18, 0x97fdc13e }, /* party re-sort: bl Party::Swap(party, from, to) */
         { 0x7d9fb0, 0xfc190fe8 }, /* PlaceUnit: str d8, [sp, #-0x70]! */
         { 0x7da03c, 0xb9400688 }, /* PlaceUnit type 1: ldr w8, [x20, #4] */
         { 0x7da04c, 0x91042119 }, /* PlaceUnit type 1: add x25, x8, #0x108 (active) */
@@ -989,15 +1004,18 @@ HOOK_DEFINE_TRAMPOLINE(GetSlotIndexHook) {
         if (k < 0)
             return slot;
 
-        /* The battle info screen uses this value as the party index. A promoted
-           unit sits behind the guest in the active list, so its slot is one
-           higher than its party index: give that caller the party index. */
-        if (caller == exl::util::modules::GetTargetOffset(dsts::off::InfoScreenSlotRet)) {
+        /* The battle info screen and the party list re-sort after a Change use
+           this value as the party position. A promoted unit sits behind the
+           guest in the active list, so its slot is one higher than its party
+           position: give those callers the party index. */
+        const bool infoScreen = caller == exl::util::modules::GetTargetOffset(dsts::off::InfoScreenSlotRet);
+        const bool partySync = caller == exl::util::modules::GetTargetOffset(dsts::off::PartySyncSlotRet);
+        if (infoScreen || partySync) {
             const s32 partyIndex = 3 + k;
             if (dsts::FirstTime(4, caller, k, slot)) {
-                dsts::LogLine("[%lu ms] fix info screen: promoted party %d -> party index %d (slot %d)",
-                              static_cast<unsigned long>(dsts::NowMs()), static_cast<int>(partyIndex), static_cast<int>(partyIndex),
-                              static_cast<int>(slot));
+                dsts::LogLine("[%lu ms] fix %s: promoted party %d -> party index %d (slot %d)",
+                              static_cast<unsigned long>(dsts::NowMs()), infoScreen ? "info screen" : "party re-sort",
+                              static_cast<int>(partyIndex), static_cast<int>(partyIndex), static_cast<int>(slot));
             }
             return partyIndex;
         }
