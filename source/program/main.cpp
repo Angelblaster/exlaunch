@@ -8,7 +8,7 @@
 
 /*
  * DSTS Six Battle - Nintendo Switch port
- * Test build v0.4
+ * Test build v0.5
  *
  * Target: Digimon Story Time Stranger (Switch) v262144
  *         main build ID 135C83CDEA06AEC2D858E1BC7D53D72F7257166C
@@ -28,12 +28,18 @@
  *      "slot <= 2" checks of the all-panels function (PC patch #002).
  *
  * v0.4 (from the first hardware test of v0.3):
- *   - Setup has a light path for an area that is already built (same flags):
- *     it re-binds the party to the existing units and returns WITHOUT calling
- *     Refresh/Position, so the v0.3 promotion never ran there. Promote after
- *     such a Setup returns and run Refresh + Position like the full path does.
  *   - Hud panel count (0x1b4f20) is capped at 4 (cmp/mov #4 at 0x1b506c);
  *     raise the cap to 7 so 5-7 shown panels reach the two-column layout.
+ *
+ * v0.5 (v0.4 hung at battle start):
+ *   - Setup has a light path for an area that is already built: it checks
+ *     that active[0..2] / standby[0..2] still hold party 0..5 and, if so,
+ *     keeps the units and returns without Refresh/Position. v0.4 promoted
+ *     after that path and the battle never started. Instead, for a battle on
+ *     a built area whose standby slots are occupied, make Setup take its own
+ *     rebuild branch (stored flag +0xd8 != current -> destroy + full path),
+ *     so promotion always happens at the end of the full path, where it was
+ *     proven on hardware.
  *
  * Everything is still written to sd:/dsts_six_battle_log.txt.
  */
@@ -46,13 +52,12 @@ namespace nn::fs {
 
 namespace dsts {
 
-    constexpr const char* kVersionText = "DSTS Six Battle test v0.4 (game v262144)";
+    constexpr const char* kVersionText = "DSTS Six Battle test v0.5 (game v262144)";
     constexpr const char* kLogPath = "sd:/dsts_six_battle_log.txt";
 
     namespace off {
         constexpr ptrdiff_t BattleAreaSetup     = 0x7d7010; /* void BattleArea::Setup(BattleArea*, int encountGroupId) */
         constexpr ptrdiff_t BattleAreaRefresh   = 0x7d8668; /* void BattleArea::Refresh(BattleArea*) */
-        constexpr ptrdiff_t BattleAreaPosition  = 0x7d890c; /* void BattleArea::Position(BattleArea*) */
         constexpr ptrdiff_t HudPanelCountCap    = 0x1b506c; /* Hud::CountShownPanels: cmp w21, #4 / mov w8, #4 */
         constexpr ptrdiff_t HudLayoutPanels     = 0x1b5290; /* void Hud::LayoutPanels(Hud*, int count) */
         constexpr ptrdiff_t HudLayoutReady      = 0x1b4c1c; /* bool Hud::IsLayoutReady(Hud*) */
@@ -68,6 +73,8 @@ namespace dsts {
     }
 
     /* BattleArea */
+    constexpr size_t kAreaBuilt    = 0xd4;  /* u8, 0 = never built (Setup takes the full path) */
+    constexpr size_t kAreaFlagCopy = 0xd8;  /* u8 copy of a start-info flag (0/1); a mismatch makes Setup rebuild */
     constexpr size_t kAreaSide     = 0xdc;  /* 0 = player */
     constexpr size_t kAreaEncount  = 0xe4;  /* encount_group id given to Setup, -1 = not a battle */
     constexpr size_t kAreaActive   = 0x108; /* Unit* [7] */
@@ -134,8 +141,12 @@ namespace dsts {
         { 0x7d806c, 0xb9402795 }, /* BattleArea::Setup: ldr w21, [x28, #0x24] (special unit) */
         { 0x7d593c, 0xa9be7bfd }, /* BattleArea ctor */
         { 0x7d8668, 0xd10143ff }, /* BattleArea::Refresh */
-        { 0x7d890c, 0xa9bd7bfd }, /* BattleArea::Position */
-        { 0x7d70cc, 0x34006028 }, /* BattleArea::Setup: cbz w8 (area not built yet -> full path) */
+        { 0x7d70c8, 0x39435268 }, /* BattleArea::Setup: ldrb w8, [x19, #0xd4] (built?) */
+        { 0x7d70cc, 0x34006028 }, /* BattleArea::Setup: cbz w8 (not built -> full path) */
+        { 0x7d70e8, 0x39436268 }, /* BattleArea::Setup: ldrb w8, [x19, #0xd8] */
+        { 0x7d70f0, 0x54005ec1 }, /* BattleArea::Setup: b.ne rebuild (0x7d7cc8) */
+        { 0x7d7ccc, 0x97fffba4 }, /* BattleArea::Setup: bl destroy units (0x7d6b5c) */
+        { 0x7d7ce4, 0x3903627b }, /* BattleArea::Setup: strb w27, [x19, #0xd8] (full path rewrites it) */
         { 0x7d8448, 0x17ffff2e }, /* BattleArea::Setup: light path end, b epilogue (skips Refresh/Position) */
         { 0x1b506c, kCmpW21_4 },  /* Hud::CountShownPanels: cmp w21, #4 */
         { 0x1b5070, kMovW8_4 },   /* Hud::CountShownPanels: mov w8, #4 */
@@ -367,6 +378,39 @@ namespace dsts {
     };
     Promotion g_Promoted[kReserveSlots] = {};
 
+    /* Fixed unit that the battle spawns itself (start info +0x24), -1 = none.
+       PC hook #000 only promotes when this is -1 or 0. */
+    s32 BattleSpecialUnit() {
+        void* game = GameFn<void* (*)()>(off::GameSingleton)();
+        void* info = game != nullptr ? Read<void*>(game, kGameBattleInfo) : nullptr;
+        return info != nullptr ? Read<s32>(info, kInfoSpecialUnit) : -1;
+    }
+
+    bool HasStandbyUnits(void* area) {
+        for (int k = 0; k < kReserveSlots; k++) {
+            void* unit = ReserveSlot(area, k);
+            if (unit != nullptr && UnitIsValid(unit))
+                return true;
+        }
+        return false;
+    }
+
+    /* A battle Setup on an area that is already built takes the light path,
+       which keeps the units and skips Refresh/Position, so there is no safe
+       point to promote in it. When standby units would have to be promoted,
+       make the stored flag copy differ: Setup then destroys the units itself
+       and takes the full path, rewriting the copy (0x7d7ce4). */
+    bool ShouldForceFullSetup(void* area, s32 encount) {
+        if (Read<s32>(area, kAreaSide) != 0 || encount == -1)
+            return false;
+        if (Read<u8>(area, kAreaBuilt) == 0)
+            return false; /* full path anyway */
+        if (!HasStandbyUnits(area))
+            return false;
+        const s32 special = BattleSpecialUnit();
+        return special == -1 || special == 0;
+    }
+
     /* Returns the number of units moved. */
     int TryPromote(void* area, const char* path, LogBuilder& log) {
         const s32 side = Read<s32>(area, kAreaSide);
@@ -378,9 +422,7 @@ namespace dsts {
             return 0;
         }
 
-        void* game = GameFn<void* (*)()>(off::GameSingleton)();
-        void* info = game != nullptr ? Read<void*>(game, kGameBattleInfo) : nullptr;
-        const s32 special = info != nullptr ? Read<s32>(info, kInfoSpecialUnit) : -1;
+        const s32 special = BattleSpecialUnit();
         if (special != -1 && special != 0) {
             log.Add("promote (%s): skipped (battle with fixed unit %d)", path, static_cast<int>(special));
             return 0;
@@ -563,19 +605,19 @@ HOOK_DEFINE_TRAMPOLINE(BattleAreaSetupHook) {
                 promoted = {};
         }
 
+        if (dsts::ShouldForceFullSetup(area, encount)) {
+            dsts::Write<u8>(area, dsts::kAreaFlagCopy, 2);
+            log.Add("force full setup: standby units present on a built area");
+            log.Flush();
+        }
+
         dsts::g_SetupArea = area;
         dsts::g_SetupRefreshSeen = false;
         Orig(area, encount);
         dsts::g_SetupArea = nullptr;
 
-        /* Light path: the party was re-bound to the existing units and Setup
-           returned without Refresh/Position. Promote now and run the two the
-           same way the full path does. */
-        if (!dsts::g_SetupRefreshSeen && dsts::TryPromote(area, "light setup", log) > 0) {
-            dsts::GameFn<void (*)(void*)>(dsts::off::BattleAreaRefresh)(area);
-            dsts::GameFn<void (*)(void*)>(dsts::off::BattleAreaPosition)(area);
-            log.Add("light setup: Refresh + Position done");
-        }
+        if (!dsts::g_SetupRefreshSeen)
+            log.Add("light setup (kept units, no promotion here)");
 
         dsts::AddArea(log, "after Setup", area);
         log.Flush();
