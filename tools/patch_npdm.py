@@ -69,14 +69,16 @@ def main():
     if acid_off + len(acid) > aci_off:
         raise SystemExit('ACID grew into ACI0; relayout not implemented')
     if fs_or:
-        # ACI0 FS access header: permissions u64 at +4. ACID FAC must already allow these bits.
+        # FS permissions (u64 at +4) live in the ACID FAC (upper bound) and the ACI0 FAH;
+        # fs grants FAC & FAH, so the bits go into both. Note: fs drops the Debug bit (62)
+        # on retail units, so SD card access needs the SdCard bit (21) itself.
         fah_off = struct.unpack_from('<I', aci, 0x20)[0]
         fac_off = struct.unpack_from('<I', acid, 0x220)[0]
-        acid_fs = struct.unpack_from('<Q', acid, fac_off + 4)[0]
-        if fs_or & ~acid_fs:
-            raise SystemExit('requested FS bits are not allowed by ACID (%#x)' % acid_fs)
-        cur = struct.unpack_from('<Q', aci, fah_off + 4)[0]
-        struct.pack_into('<Q', aci, fah_off + 4, cur | fs_or)
+        acid_fs = struct.unpack_from('<Q', acid, fac_off + 4)[0] | fs_or
+        aci_fs = struct.unpack_from('<Q', aci, fah_off + 4)[0] | fs_or
+        struct.pack_into('<Q', acid, fac_off + 4, acid_fs)
+        struct.pack_into('<Q', aci, fah_off + 4, aci_fs)
+        print('fs permissions: ACID FAC %#018x, ACI0 FAH %#018x, effective %#018x' % (acid_fs, aci_fs, acid_fs & aci_fs))
     out = bytearray(d[:aci_off])
     out[acid_off:acid_off + len(acid)] = acid
     out += aci

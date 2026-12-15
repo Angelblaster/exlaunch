@@ -55,7 +55,7 @@ jobs:
           set -euo pipefail
           # Original game main.npdm (v262144) + svcMapProcessMemory/svcUnmapProcessMemory + SD log permission.
           base64 -d npdm/main.npdm.b64 > /tmp/orig.npdm
-          python3 tools/patch_npdm.py /tmp/orig.npdm /tmp/main.npdm 0x74,0x75 0x4000000000000000
+          python3 tools/patch_npdm.py /tmp/orig.npdm /tmp/main.npdm 0x74,0x75 0x4000000000200000
           EXEFS=pkg/atmosphere/contents/010062E01FE0C000/exefs
           mkdir -p "$EXEFS"
           cp out/deploy/subsdk9 "$EXEFS/subsdk9"

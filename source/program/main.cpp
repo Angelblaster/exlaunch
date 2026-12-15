@@ -8,7 +8,7 @@
 
 /*
  * DSTS Six Battle - Nintendo Switch port
- * Probe build v0.1
+ * Probe build v0.2
  *
  * Target: Digimon Story Time Stranger (Switch) v262144
  *         main build ID 135C83CDEA06AEC2D858E1BC7D53D72F7257166C
@@ -16,16 +16,20 @@
  * This build does NOT change how the game plays. It only writes what the game
  * does into sd:/dsts_six_battle_log.txt so that the PC -> Switch mapping can be
  * confirmed on real hardware before any real patch is made.
+ *
+ * v0.2: the log is now started as soon as the game mounts its RomFS (title
+ *       screen), and it always states whether the signature check passed.
  */
 
 namespace nn::fs {
     /* Not declared by exlaunch's headers. */
     Result DeleteFile(char const* path);
+    Result MountRom(char const* name, void* cache, unsigned long cacheSize);
 }
 
 namespace dsts {
 
-    constexpr const char* kVersionText = "DSTS Six Battle probe v0.1 (game v262144)";
+    constexpr const char* kVersionText = "DSTS Six Battle probe v0.2 (game v262144)";
     constexpr const char* kLogPath = "sd:/dsts_six_battle_log.txt";
 
     namespace off {
@@ -62,7 +66,31 @@ namespace dsts {
     bool g_SdReady = false;
     bool g_SdBroken = false;
     int g_MountFailures = 0;
+    u32 g_LastMountRc = 0;
     s64 g_LogOffset = 0;
+
+    /* Boot report, filled in by exl_main. The file system must not be touched that
+       early (the game has not set its fs allocator yet), so it is written later. */
+    constexpr int kSignatureCount = static_cast<int>(sizeof(kSignatures) / sizeof(kSignatures[0]));
+    int g_SigFailIndex = -1; /* -1: every signature matched */
+    u32 g_SigFound = 0;
+    bool g_HooksInstalled = false;
+
+    int FormatBootReport(char* out, size_t size) {
+        const void* base = reinterpret_cast<const void*>(exl::util::modules::GetTargetStart());
+        if (g_SigFailIndex < 0) {
+            return std::snprintf(out, size,
+                                 "%s\nmain base = %p\nsignatures: OK (%d/%d), hooks installed=%d\nsd mount: ok (failed tries before: %d, last rc=0x%x)\n",
+                                 kVersionText, base, kSignatureCount, kSignatureCount, g_HooksInstalled ? 1 : 0,
+                                 g_MountFailures, static_cast<unsigned>(g_LastMountRc));
+        }
+        const Signature& sig = kSignatures[g_SigFailIndex];
+        return std::snprintf(out, size,
+                             "%s\nmain base = %p\nsignatures: MISMATCH #%d at main+0x%lx found=%08x expected=%08x -> hooks NOT installed\nsd mount: ok (failed tries before: %d, last rc=0x%x)\n",
+                             kVersionText, base, g_SigFailIndex, static_cast<unsigned long>(sig.offset),
+                             static_cast<unsigned>(g_SigFound), static_cast<unsigned>(sig.insn),
+                             g_MountFailures, static_cast<unsigned>(g_LastMountRc));
+    }
 
     bool WriteAt(nn::fs::FileHandle handle, const char* data, size_t len) {
         const auto option = nn::fs::WriteOption::CreateOption(nn::fs::WriteOptionFlag_Flush);
@@ -82,8 +110,10 @@ namespace dsts {
 
             bool first = false;
             if (!g_SdReady) {
-                if (nn::fs::MountSdCardForDebug("sd") != 0) {
+                const Result rc = nn::fs::MountSdCardForDebug("sd");
+                if (rc != 0) {
                     /* Too early or not permitted: retry on later calls, then give up. */
+                    g_LastMountRc = rc;
                     if (++g_MountFailures >= 20)
                         g_SdBroken = true;
                     break;
@@ -100,9 +130,8 @@ namespace dsts {
                 break;
 
             if (first) {
-                char header[160];
-                int n = std::snprintf(header, sizeof(header), "%s\nmain base = %p\n", kVersionText,
-                                      reinterpret_cast<void*>(exl::util::modules::GetTargetStart()));
+                char header[512];
+                int n = FormatBootReport(header, sizeof(header));
                 if (n > 0) {
                     size_t hlen = static_cast<size_t>(n) < sizeof(header) ? static_cast<size_t>(n) : sizeof(header) - 1;
                     WriteAt(handle, header, hlen);
@@ -165,11 +194,15 @@ namespace dsts {
     }
 
     bool CheckSignatures() {
-        for (const auto& sig : kSignatures) {
+        for (int i = 0; i < kSignatureCount; i++) {
+            const Signature& sig = kSignatures[i];
             u32 insn;
             std::memcpy(&insn, reinterpret_cast<const void*>(exl::util::modules::GetTargetOffset(sig.offset)), sizeof(insn));
-            if (insn != sig.insn)
+            if (insn != sig.insn) {
+                g_SigFailIndex = i;
+                g_SigFound = insn;
                 return false;
+            }
         }
         return true;
     }
@@ -251,9 +284,25 @@ HOOK_DEFINE_TRAMPOLINE(GetPlayerPartyUnitHook) {
     }
 };
 
+/* SDK function (resolved by name, so it does not depend on the game version).
+   The game mounts its RomFS right after setting up the file system, which makes
+   this the earliest safe point to open the SD card and write the boot report. */
+HOOK_DEFINE_TRAMPOLINE(MountRomHook) {
+    static Result Callback(char const* name, void* cache, unsigned long cacheSize) {
+        const Result rc = Orig(name, cache, cacheSize);
+        dsts::LogBuilder log;
+        log.Add("[boot] nn::fs::MountRom(\"%s\") -> 0x%x", name != nullptr ? name : "(null)", static_cast<unsigned>(rc));
+        log.Flush();
+        return rc;
+    }
+};
+
 extern "C" void exl_main(void* x0, void* x1) {
     /* Setup hooking environment. */
     exl::hook::Initialize();
+
+    /* Always installed, so the log also appears when the signature check fails. */
+    MountRomHook::InstallAtFuncPtr(nn::fs::MountRom);
 
     /* Refuse to touch anything unless this is exactly game v262144. */
     if (!dsts::CheckSignatures())
@@ -262,6 +311,7 @@ extern "C" void exl_main(void* x0, void* x1) {
     BattleAreaSetupHook::InstallAtOffset(dsts::off::BattleAreaSetup);
     HudLayoutPanelsHook::InstallAtOffset(dsts::off::HudLayoutPanels);
     GetPlayerPartyUnitHook::InstallAtOffset(dsts::off::GetPlayerPartyUnit);
+    dsts::g_HooksInstalled = true;
 }
 
 extern "C" NORETURN void exl_exception_entry() {
