@@ -8,7 +8,7 @@
 
 /*
  * DSTS Six Battle - Nintendo Switch port
- * Test build v0.3
+ * Test build v0.4
  *
  * Target: Digimon Story Time Stranger (Switch) v262144
  *         main build ID 135C83CDEA06AEC2D858E1BC7D53D72F7257166C
@@ -27,6 +27,14 @@
  *   4. Panel slot limits: SetPanelSlot (slot <= 3 -> <= 6) and the 11 unrolled
  *      "slot <= 2" checks of the all-panels function (PC patch #002).
  *
+ * v0.4 (from the first hardware test of v0.3):
+ *   - Setup has a light path for an area that is already built (same flags):
+ *     it re-binds the party to the existing units and returns WITHOUT calling
+ *     Refresh/Position, so the v0.3 promotion never ran there. Promote after
+ *     such a Setup returns and run Refresh + Position like the full path does.
+ *   - Hud panel count (0x1b4f20) is capped at 4 (cmp/mov #4 at 0x1b506c);
+ *     raise the cap to 7 so 5-7 shown panels reach the two-column layout.
+ *
  * Everything is still written to sd:/dsts_six_battle_log.txt.
  */
 
@@ -38,12 +46,14 @@ namespace nn::fs {
 
 namespace dsts {
 
-    constexpr const char* kVersionText = "DSTS Six Battle test v0.3 (game v262144)";
+    constexpr const char* kVersionText = "DSTS Six Battle test v0.4 (game v262144)";
     constexpr const char* kLogPath = "sd:/dsts_six_battle_log.txt";
 
     namespace off {
         constexpr ptrdiff_t BattleAreaSetup     = 0x7d7010; /* void BattleArea::Setup(BattleArea*, int encountGroupId) */
         constexpr ptrdiff_t BattleAreaRefresh   = 0x7d8668; /* void BattleArea::Refresh(BattleArea*) */
+        constexpr ptrdiff_t BattleAreaPosition  = 0x7d890c; /* void BattleArea::Position(BattleArea*) */
+        constexpr ptrdiff_t HudPanelCountCap    = 0x1b506c; /* Hud::CountShownPanels: cmp w21, #4 / mov w8, #4 */
         constexpr ptrdiff_t HudLayoutPanels     = 0x1b5290; /* void Hud::LayoutPanels(Hud*, int count) */
         constexpr ptrdiff_t HudLayoutReady      = 0x1b4c1c; /* bool Hud::IsLayoutReady(Hud*) */
         constexpr ptrdiff_t HudAttachPanel      = 0x1b3b28; /* void Panel::Attach(Panel*, Pane* parent, const char* anchor) */
@@ -105,6 +115,10 @@ namespace dsts {
     constexpr u32 kCmpW8_6 = 0x7100191f;
     constexpr u32 kCmpW2_3 = 0x71000c5f;
     constexpr u32 kCmpW2_6 = 0x7100185f;
+    constexpr u32 kCmpW21_4 = 0x710012bf;
+    constexpr u32 kCmpW21_7 = 0x71001ebf;
+    constexpr u32 kMovW8_4 = 0x52800088;
+    constexpr u32 kMovW8_7 = 0x528000e8;
 
     /* Instruction words that must match game v262144 before anything is touched. */
     struct Signature {
@@ -120,6 +134,11 @@ namespace dsts {
         { 0x7d806c, 0xb9402795 }, /* BattleArea::Setup: ldr w21, [x28, #0x24] (special unit) */
         { 0x7d593c, 0xa9be7bfd }, /* BattleArea ctor */
         { 0x7d8668, 0xd10143ff }, /* BattleArea::Refresh */
+        { 0x7d890c, 0xa9bd7bfd }, /* BattleArea::Position */
+        { 0x7d70cc, 0x34006028 }, /* BattleArea::Setup: cbz w8 (area not built yet -> full path) */
+        { 0x7d8448, 0x17ffff2e }, /* BattleArea::Setup: light path end, b epilogue (skips Refresh/Position) */
+        { 0x1b506c, kCmpW21_4 },  /* Hud::CountShownPanels: cmp w21, #4 */
+        { 0x1b5070, kMovW8_4 },   /* Hud::CountShownPanels: mov w8, #4 */
         { 0x1b5290, 0xd10203ff }, /* Hud::LayoutPanels: sub sp, sp, #0x80 */
         { 0x1b52c8, 0xf9405508 }, /* Hud::LayoutPanels: ldr x8, [x8, #0xa8] */
         { 0x1b4c1c, 0xa9be7bfd }, /* Hud::IsLayoutReady */
@@ -335,9 +354,10 @@ namespace dsts {
     /* Promotion of standby units                                          */
     /* ------------------------------------------------------------------ */
 
-    /* Set while BattleArea::Setup runs; Refresh is called once at its end. */
+    /* Set while BattleArea::Setup runs. The full path calls Refresh once at its
+       end; the light path (area already built) returns without calling it. */
     void* g_SetupArea = nullptr;
-    bool g_SetupPromoted = false;
+    bool g_SetupRefreshSeen = false;
 
     /* Party index 3 + k -> unit that was moved out of standby slot k. */
     struct Promotion {
@@ -347,22 +367,23 @@ namespace dsts {
     };
     Promotion g_Promoted[kReserveSlots] = {};
 
-    void TryPromote(void* area, LogBuilder& log) {
+    /* Returns the number of units moved. */
+    int TryPromote(void* area, const char* path, LogBuilder& log) {
         const s32 side = Read<s32>(area, kAreaSide);
         const s32 encount = Read<s32>(area, kAreaEncount);
         if (side != 0)
-            return;
+            return 0;
         if (encount == -1) {
-            log.Add("promote: skipped (setup without encount group)");
-            return;
+            log.Add("promote (%s): skipped (setup without encount group)", path);
+            return 0;
         }
 
         void* game = GameFn<void* (*)()>(off::GameSingleton)();
         void* info = game != nullptr ? Read<void*>(game, kGameBattleInfo) : nullptr;
         const s32 special = info != nullptr ? Read<s32>(info, kInfoSpecialUnit) : -1;
         if (special != -1 && special != 0) {
-            log.Add("promote: skipped (battle with fixed unit %d)", static_cast<int>(special));
-            return;
+            log.Add("promote (%s): skipped (battle with fixed unit %d)", path, static_cast<int>(special));
+            return 0;
         }
 
         /* Same rule as PC hook #000: each valid standby unit goes to the first
@@ -395,7 +416,8 @@ namespace dsts {
 
         for (int k = 0; k < kReserveSlots; k++)
             g_Promoted[k] = promoted[k];
-        log.Add("promote: %d unit(s) moved (encount=%d)", moved, static_cast<int>(encount));
+        log.Add("promote (%s): %d unit(s) moved (encount=%d)", path, moved, static_cast<int>(encount));
+        return moved;
     }
 
     /* Finds the unit of party index 3 + k among the current player active slots. */
@@ -517,6 +539,10 @@ namespace dsts {
             patcher.Seek(static_cast<uintptr_t>(site));
             patcher.Write<u32>(kCmpW8_6);
         }
+        /* Shown panel count: min(n, 4) -> min(n, 7). */
+        patcher.Seek(static_cast<uintptr_t>(off::HudPanelCountCap));
+        patcher.Write<u32>(kCmpW21_7);
+        patcher.Write<u32>(kMovW8_7);
     }
 }
 
@@ -538,22 +564,31 @@ HOOK_DEFINE_TRAMPOLINE(BattleAreaSetupHook) {
         }
 
         dsts::g_SetupArea = area;
-        dsts::g_SetupPromoted = false;
+        dsts::g_SetupRefreshSeen = false;
         Orig(area, encount);
         dsts::g_SetupArea = nullptr;
+
+        /* Light path: the party was re-bound to the existing units and Setup
+           returned without Refresh/Position. Promote now and run the two the
+           same way the full path does. */
+        if (!dsts::g_SetupRefreshSeen && dsts::TryPromote(area, "light setup", log) > 0) {
+            dsts::GameFn<void (*)(void*)>(dsts::off::BattleAreaRefresh)(area);
+            dsts::GameFn<void (*)(void*)>(dsts::off::BattleAreaPosition)(area);
+            log.Add("light setup: Refresh + Position done");
+        }
 
         dsts::AddArea(log, "after Setup", area);
         log.Flush();
     }
 };
 
-/* Called once at the very end of Setup, before Position (PC hook #000). */
+/* Called once at the very end of Setup's full path, before Position (PC hook #000). */
 HOOK_DEFINE_TRAMPOLINE(BattleAreaRefreshHook) {
     static void Callback(void* area) {
-        if (area == dsts::g_SetupArea && !dsts::g_SetupPromoted) {
-            dsts::g_SetupPromoted = true;
+        if (area == dsts::g_SetupArea && !dsts::g_SetupRefreshSeen) {
+            dsts::g_SetupRefreshSeen = true;
             dsts::LogBuilder log;
-            dsts::TryPromote(area, log);
+            dsts::TryPromote(area, "full setup", log);
             log.Flush();
         }
         Orig(area);
