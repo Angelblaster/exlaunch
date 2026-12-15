@@ -8,7 +8,7 @@
 
 /*
  * DSTS Six Battle - Nintendo Switch port
- * Test build v0.5
+ * Test build v0.6 (diagnostic)
  *
  * Target: Digimon Story Time Stranger (Switch) v262144
  *         main build ID 135C83CDEA06AEC2D858E1BC7D53D72F7257166C
@@ -41,6 +41,14 @@
  *     so promotion always happens at the end of the full path, where it was
  *     proven on hardware.
  *
+ * v0.6 (v0.5 works; the battle info screen of a promoted Digimon shows the
+ *       NEXT party member's level/personality/equipment, and the last one
+ *       locks input): log, once per caller, every read of a promoted unit's
+ *       slot index (GetSlotIndex 0x5d93f4, 4..6 while its party index is 3..5
+ *       because the guest keeps slot 3) and every party entry lookup with an
+ *       index >= 3 (0x507a3c / 0x50c658). The callers that show up when the
+ *       info screen opens are the ones to fix. Nothing else changes.
+ *
  * Everything is still written to sd:/dsts_six_battle_log.txt.
  */
 
@@ -52,7 +60,7 @@ namespace nn::fs {
 
 namespace dsts {
 
-    constexpr const char* kVersionText = "DSTS Six Battle test v0.5 (game v262144)";
+    constexpr const char* kVersionText = "DSTS Six Battle test v0.6 diag (game v262144)";
     constexpr const char* kLogPath = "sd:/dsts_six_battle_log.txt";
 
     namespace off {
@@ -69,6 +77,9 @@ namespace dsts {
         constexpr ptrdiff_t GetPlayerActiveUnit = 0x5673a0; /* Unit* GetPlayerActiveUnit(int activeSlot) */
         constexpr ptrdiff_t GameSingleton       = 0x525f94; /* Game* GetGame(); battle start info at +0x80 */
         constexpr ptrdiff_t UnitIsValid         = 0x5dfd9c; /* bool IsValid(Unit*) */
+        constexpr ptrdiff_t UnitSlotIndex       = 0x5d93f4; /* int GetSlotIndex(Unit*): active index, standby index + 3 */
+        constexpr ptrdiff_t PartyEntryAt        = 0x507a3c; /* Entry* Party::EntryAt(Party*, int) */
+        constexpr ptrdiff_t PartyMemberAt       = 0x50c658; /* Entry* Party::MemberAt(Party*, int) */
         constexpr ptrdiff_t PanelSlotLimit      = 0x1b65e8; /* Hud::SetPanelSlot: cmp w2, #3 */
     }
 
@@ -163,6 +174,10 @@ namespace dsts {
         { 0x525f94, 0xa9be7bfd }, /* GetGame */
         { 0x526870, 0xf9404000 }, /* Game::GetBattleInfo: ldr x0, [x0, #0x80] */
         { 0x5dfd9c, 0xb4000120 }, /* IsValid: cbz x0 */
+        { 0x5d93f4, 0xa9bd7bfd }, /* GetSlotIndex */
+        { 0x5d9070, 0x940000e1 }, /* Unit HUD update: bl GetSlotIndex (-> SetPanelSlot) */
+        { 0x507a3c, 0x37f80161 }, /* Party::EntryAt: tbnz w1, #31 */
+        { 0x50c658, 0x37f80161 }, /* Party::MemberAt: tbnz w1, #31 */
         { 0x1b65e0, 0x7100143f }, /* Hud::SetPanelSlot: cmp w1, #5 */
         { 0x1b65e8, kCmpW2_3 },   /* Hud::SetPanelSlot: cmp w2, #3 */
         { 0x1b639c, kCmpW8_2 }, { 0x1b63a8, kCmpW8_2 }, { 0x1b63b4, kCmpW8_2 }, { 0x1b63c0, kCmpW8_2 },
@@ -271,6 +286,21 @@ namespace dsts {
             }
         }
     };
+
+    /* One line with its own small frame, for hooks on hot or deep call paths:
+       a LogBuilder (4 KB) in the hook would be reserved on every call. */
+    __attribute__((noinline, format(printf, 1, 2))) void LogLine(const char* fmt, ...) {
+        char buf[256];
+        va_list args;
+        va_start(args, fmt);
+        const int n = std::vsnprintf(buf, sizeof(buf) - 1, fmt, args);
+        va_end(args);
+        if (n < 0)
+            return;
+        size_t len = static_cast<size_t>(n) < sizeof(buf) - 1 ? static_cast<size_t>(n) : sizeof(buf) - 2;
+        buf[len++] = '\n';
+        WriteRaw(buf, len);
+    }
 
     void LogBuilder::Add(const char* fmt, ...) {
         if (m_Len + 2 >= sizeof(m_Buf))
@@ -485,6 +515,71 @@ namespace dsts {
     void* g_LastPartyUnit[6] = {};
 
     /* ------------------------------------------------------------------ */
+    /* v0.6 diagnostics                                                    */
+    /* ------------------------------------------------------------------ */
+
+    int PromotedIndexOf(const void* unit) {
+        if (unit == nullptr)
+            return -1;
+        for (int k = 0; k < kReserveSlots; k++) {
+            if (g_Promoted[k].unit == unit)
+                return k;
+        }
+        return -1;
+    }
+
+    bool AnyPromoted() {
+        for (const auto& promoted : g_Promoted) {
+            if (promoted.unit != nullptr)
+                return true;
+        }
+        return false;
+    }
+
+    u64 NowMs() {
+        u64 ticks;
+        asm volatile("mrs %0, cntpct_el0" : "=r"(ticks)); /* 19.2 MHz */
+        return ticks / 19200;
+    }
+
+    unsigned long MainOffset(uintptr_t addr) {
+        return static_cast<unsigned long>(addr - exl::util::modules::GetTargetStart());
+    }
+
+    /* (kind, caller, a, b) combinations already logged. */
+    struct SeenCall {
+        int kind;
+        uintptr_t caller;
+        s32 a;
+        s32 b;
+    };
+    constexpr int kSeenMax = 128;
+    SeenCall g_Seen[kSeenMax];
+    int g_SeenCount = 0;
+    std::atomic_flag g_SeenLock;
+
+    bool FirstTime(int kind, uintptr_t caller, s32 a, s32 b) {
+        while (g_SeenLock.test_and_set(std::memory_order_acquire)) {
+        }
+        bool first = true;
+        for (int i = 0; i < g_SeenCount; i++) {
+            const SeenCall& s = g_Seen[i];
+            if (s.kind == kind && s.caller == caller && s.a == a && s.b == b) {
+                first = false;
+                break;
+            }
+        }
+        if (first) {
+            if (g_SeenCount < kSeenMax)
+                g_Seen[g_SeenCount++] = { kind, caller, a, b };
+            else
+                first = false; /* table full: stop logging */
+        }
+        g_SeenLock.clear(std::memory_order_release);
+        return first;
+    }
+
+    /* ------------------------------------------------------------------ */
     /* HUD layout                                                          */
     /* ------------------------------------------------------------------ */
 
@@ -672,11 +767,47 @@ HOOK_DEFINE_TRAMPOLINE(GetPlayerPartyUnitHook) {
 
         if (index >= 0 && index < 6 && dsts::g_LastPartyUnit[index] != unit) {
             dsts::g_LastPartyUnit[index] = unit;
-            dsts::LogBuilder log;
-            log.Add("GetPlayerPartyUnit(%d) -> %p", static_cast<int>(index), unit);
-            log.Flush();
+            dsts::LogLine("GetPlayerPartyUnit(%d) -> %p", static_cast<int>(index), unit);
         }
         return unit;
+    }
+};
+
+/* v0.6 diagnostics: who turns a promoted unit into a slot / party index. */
+HOOK_DEFINE_TRAMPOLINE(GetSlotIndexHook) {
+    static s32 Callback(void* unit) {
+        const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+        const s32 slot = Orig(unit);
+        const int k = dsts::PromotedIndexOf(unit);
+        if (k >= 0 && dsts::FirstTime(1, caller, k, slot)) {
+            dsts::LogLine("[%lu ms] diag GetSlotIndex: promoted party %d -> slot %d, caller main+0x%lx",
+                          static_cast<unsigned long>(dsts::NowMs()), 3 + k, static_cast<int>(slot), dsts::MainOffset(caller));
+        }
+        return slot;
+    }
+};
+
+HOOK_DEFINE_TRAMPOLINE(PartyEntryAtHook) {
+    static void* Callback(void* party, s32 index) {
+        const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+        void* entry = Orig(party, index);
+        if (index >= 3 && dsts::AnyPromoted() && dsts::FirstTime(2, caller, index, entry != nullptr ? 1 : 0)) {
+            dsts::LogLine("[%lu ms] diag Party::EntryAt(%d) -> %p, caller main+0x%lx",
+                          static_cast<unsigned long>(dsts::NowMs()), static_cast<int>(index), entry, dsts::MainOffset(caller));
+        }
+        return entry;
+    }
+};
+
+HOOK_DEFINE_TRAMPOLINE(PartyMemberAtHook) {
+    static void* Callback(void* party, s32 index) {
+        const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+        void* entry = Orig(party, index);
+        if (index >= 3 && dsts::AnyPromoted() && dsts::FirstTime(3, caller, index, entry != nullptr ? 1 : 0)) {
+            dsts::LogLine("[%lu ms] diag Party::MemberAt(%d) -> %p, caller main+0x%lx",
+                          static_cast<unsigned long>(dsts::NowMs()), static_cast<int>(index), entry, dsts::MainOffset(caller));
+        }
+        return entry;
     }
 };
 
@@ -709,6 +840,9 @@ extern "C" void exl_main(void* x0, void* x1) {
     BattleAreaRefreshHook::InstallAtOffset(dsts::off::BattleAreaRefresh);
     HudLayoutPanelsHook::InstallAtOffset(dsts::off::HudLayoutPanels);
     GetPlayerPartyUnitHook::InstallAtOffset(dsts::off::GetPlayerPartyUnit);
+    GetSlotIndexHook::InstallAtOffset(dsts::off::UnitSlotIndex);
+    PartyEntryAtHook::InstallAtOffset(dsts::off::PartyEntryAt);
+    PartyMemberAtHook::InstallAtOffset(dsts::off::PartyMemberAt);
     dsts::g_HooksInstalled = true;
 }
 
