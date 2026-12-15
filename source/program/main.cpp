@@ -8,7 +8,7 @@
 
 /*
  * DSTS Six Battle - Nintendo Switch port
- * Test build v0.9
+ * Test build v0.10
  *
  * Target: Digimon Story Time Stranger (Switch) v262144
  *         main build ID 135C83CDEA06AEC2D858E1BC7D53D72F7257166C
@@ -84,6 +84,15 @@
  *       one the standby order after the battle and the info screen would be
  *       off. That caller now gets the party index too, like the info screen.
  *
+ * v0.10 (v0.9 hardware): in the mixed state (some promoted units sent back,
+ *       others still in active 5-7) the Change command is offered on a
+ *       promoted unit's own turn, but the game's Change only swaps active 1-3
+ *       with standby, so it cannot work for a unit in active 5-7. Chosen
+ *       behaviour: as soon as the game places a unit over a promoted one, ALL
+ *       promoted units go back to standby. From then on the battle is exactly
+ *       the base game layout (3 + guest + story units, standby members in
+ *       standby), so Change and everything else behave as in the base game.
+ *
  * Everything is still written to sd:/dsts_six_battle_log.txt.
  */
 
@@ -95,7 +104,7 @@ namespace nn::fs {
 
 namespace dsts {
 
-    constexpr const char* kVersionText = "DSTS Six Battle test v0.9 (game v262144)";
+    constexpr const char* kVersionText = "DSTS Six Battle test v0.10 (game v262144)";
     constexpr const char* kLogPath = "sd:/dsts_six_battle_log.txt";
 
     namespace off {
@@ -715,6 +724,15 @@ namespace dsts {
         return true;
     }
 
+    /* Active slot holding promoted unit k, -1 if none. */
+    int ActiveSlotOfPromoted(void* area, int k) {
+        for (int i = 0; i < kActiveSlots; i++) {
+            if (IsPromotedUnit(ActiveSlot(area, i), g_Promoted[k]))
+                return i;
+        }
+        return -1;
+    }
+
     /* ------------------------------------------------------------------ */
     /* HUD layout                                                          */
     /* ------------------------------------------------------------------ */
@@ -956,8 +974,22 @@ HOOK_DEFINE_TRAMPOLINE(BattleAreaPlaceUnitHook) {
         bool clearedInherit = false;
         const int k = type == 1 ? dsts::PromotedIndexOf(current) : -1;
         if (k >= 0 && incoming != current) {
+            /* The story takes over the extra slots: every promoted unit goes back
+               to standby, so the rest of the battle runs on the base game layout
+               (the game's Change cannot move a unit in active 5-7). */
             involved = true;
-            if (!dsts::ReturnToStandby(area, index, k, log)) {
+            log.Add("  story claims active[%d] held by party %d: all promoted units go back to standby", index, 3 + k);
+            const bool targetBack = dsts::ReturnToStandby(area, index, k, log);
+            for (int j = 0; j < dsts::kReserveSlots; j++) {
+                if (j == k || dsts::g_Promoted[j].unit == nullptr)
+                    continue;
+                const int slot = dsts::ActiveSlotOfPromoted(area, j);
+                if (slot < 0)
+                    continue;
+                if (!dsts::ReturnToStandby(area, slot, j, log))
+                    log.Add("  -> standby[%d] is taken: party %d stays in active[%d]", j, 3 + j, slot);
+            }
+            if (!targetBack) {
                 /* Its standby slot is taken: let the game replace it, but do not
                    let the newcomer take over its HP ratio and party panel. */
                 if (inherit != 0) {
