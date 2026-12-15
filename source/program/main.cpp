@@ -62,8 +62,8 @@
  *       placed by BattleArea::PlaceUnit (0x7d9fb0) into an active slot that
  *       the base game always leaves empty (5th-7th). With promotion that slot
  *       holds a promoted unit, so the game took its "replace" path: the old
- *       unit was hidden and queued for deletion, and the newcomer inherited
- *       its HP/SP ratio and panel number (ghost panel, unit gone, and the
+ *       unit was hidden and queued for deletion without being marked off the
+ *       field, so nothing ever hid its panel (ghost panel, unit gone, and the
  *       promotion record pointing at freed memory). Now, before the game
  *       places a unit over a promoted one, that unit goes back to its own
  *       standby slot (taken off the field the way the game takes off a unit
