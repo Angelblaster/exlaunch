@@ -8,17 +8,26 @@
 
 /*
  * DSTS Six Battle - Nintendo Switch port
- * Probe build v0.2
+ * Test build v0.3
  *
  * Target: Digimon Story Time Stranger (Switch) v262144
  *         main build ID 135C83CDEA06AEC2D858E1BC7D53D72F7257166C
  *
- * This build does NOT change how the game plays. It only writes what the game
- * does into sd:/dsts_six_battle_log.txt so that the PC -> Switch mapping can be
- * confirmed on real hardware before any real patch is made.
+ * Port of "DSTS Waiting Slot Digimon Battle Crash Collector" (PC, Reloaded-II).
  *
- * v0.2: the log is now started as soon as the game mounts its RomFS (title
- *       screen), and it always states whether the signature check passed.
+ * Unlike the PC mod, the battle area is not enlarged: its active array already
+ * has 7 slots, which fits 6 party Digimon + 1 guest, and the battle HUD already
+ * owns 6 party panels + 1 guest panel. So the work is:
+ *   1. At the end of BattleArea::Setup (right before Refresh/Position, same
+ *      place as PC hook #000) move valid standby units into empty active slots.
+ *   2. GetPlayerPartyUnit(3..5) normally reads the standby slots, which are now
+ *      empty; return the promoted unit instead (PC hooks #007-#010).
+ *   3. Hud::LayoutPanels only knows anchor sets for 1-4 panels (5+ crashes);
+ *      lay out 5-7 panels in two columns like PC hook #001.
+ *   4. Panel slot limits: SetPanelSlot (slot <= 3 -> <= 6) and the 11 unrolled
+ *      "slot <= 2" checks of the all-panels function (PC patch #002).
+ *
+ * Everything is still written to sd:/dsts_six_battle_log.txt.
  */
 
 namespace nn::fs {
@@ -29,17 +38,75 @@ namespace nn::fs {
 
 namespace dsts {
 
-    constexpr const char* kVersionText = "DSTS Six Battle probe v0.2 (game v262144)";
+    constexpr const char* kVersionText = "DSTS Six Battle test v0.3 (game v262144)";
     constexpr const char* kLogPath = "sd:/dsts_six_battle_log.txt";
 
     namespace off {
-        constexpr ptrdiff_t BattleAreaSetup    = 0x7d7010; /* void BattleArea::Setup(BattleArea*, int mode) */
-        constexpr ptrdiff_t HudLayoutPanels    = 0x1b5290; /* void Hud::LayoutPanels(Hud*, int count) */
-        constexpr ptrdiff_t GetPlayerPartyUnit = 0x5674a0; /* Unit* GetPlayerPartyUnit(int partyIndex) */
-        constexpr ptrdiff_t UnitIsValid        = 0x5dfd9c; /* bool IsValid(Unit*) */
+        constexpr ptrdiff_t BattleAreaSetup     = 0x7d7010; /* void BattleArea::Setup(BattleArea*, int encountGroupId) */
+        constexpr ptrdiff_t BattleAreaRefresh   = 0x7d8668; /* void BattleArea::Refresh(BattleArea*) */
+        constexpr ptrdiff_t HudLayoutPanels     = 0x1b5290; /* void Hud::LayoutPanels(Hud*, int count) */
+        constexpr ptrdiff_t HudLayoutReady      = 0x1b4c1c; /* bool Hud::IsLayoutReady(Hud*) */
+        constexpr ptrdiff_t HudAttachPanel      = 0x1b3b28; /* void Panel::Attach(Panel*, Pane* parent, const char* anchor) */
+        constexpr ptrdiff_t LayoutFindPane      = 0xa8cd10; /* Pane* Layout::FindPane(Layout*, const u32* nameHash) */
+        constexpr ptrdiff_t LayoutSetPaneOffset = 0xa8d060; /* void Layout::SetPaneOffset(Layout*, const u32* nameHash, const float vec[4]) */
+        constexpr ptrdiff_t NameHash            = 0xb00e20; /* u32 NameHash(const char*) */
+        constexpr ptrdiff_t GetPlayerPartyUnit  = 0x5674a0; /* Unit* GetPlayerPartyUnit(int partyIndex) */
+        constexpr ptrdiff_t GetPlayerActiveUnit = 0x5673a0; /* Unit* GetPlayerActiveUnit(int activeSlot) */
+        constexpr ptrdiff_t GameSingleton       = 0x525f94; /* Game* GetGame(); battle start info at +0x80 */
+        constexpr ptrdiff_t UnitIsValid         = 0x5dfd9c; /* bool IsValid(Unit*) */
+        constexpr ptrdiff_t PanelSlotLimit      = 0x1b65e8; /* Hud::SetPanelSlot: cmp w2, #3 */
     }
 
-    /* Instruction words that must match game v262144 before anything is hooked. */
+    /* BattleArea */
+    constexpr size_t kAreaSide     = 0xdc;  /* 0 = player */
+    constexpr size_t kAreaEncount  = 0xe4;  /* encount_group id given to Setup, -1 = not a battle */
+    constexpr size_t kAreaActive   = 0x108; /* Unit* [7] */
+    constexpr size_t kAreaReserve  = 0x140; /* Unit* [3] */
+    constexpr size_t kAreaSpecial  = 0x158; /* Unit* [4] */
+    constexpr int kActiveSlots     = 7;
+    constexpr int kReserveSlots    = 3;
+
+    /* Unit */
+    constexpr size_t kUnitSpecies  = 0xd8;
+    constexpr size_t kUnitUid      = 0xdc;
+    constexpr size_t kUnitKind     = 0xe8;  /* 1 = Digimon, 2 = agent */
+
+    /* Battle start info (Game+0x80) */
+    constexpr size_t kGameBattleInfo   = 0x80;
+    constexpr size_t kInfoSpecialUnit  = 0x24; /* fixed unit spawned by the battle, -1 = none */
+
+    /* Battle HUD */
+    constexpr size_t kHudLayoutRoot  = 0x40;
+    constexpr size_t kHudPanels      = 0x50;
+    constexpr size_t kHudPanelStride = 0x3a0;
+    constexpr size_t kHudGuestPanel  = 0x1610;
+    constexpr size_t kHudGuestFlag   = 0x19a8;
+    constexpr int kHudPartyPanels    = 6;
+
+    /* Panel (inside the HUD) */
+    constexpr size_t kPanelState     = 0x90;  /* 3 = shown, 5/6 = entering */
+    constexpr size_t kPanelLayout    = 0xa0;
+    constexpr size_t kPanelUsed      = 0x398;
+    constexpr size_t kPanelSlot      = 0x39c;
+
+    /* Two-column layout (values of PC hook #001, offsets from anchor status_pos00_00). */
+    constexpr float kColumnX[2]   = { -0.32f, 0.03f };
+    constexpr float kRowTop       = 0.045f;
+    constexpr float kRowSpacing   = 0.105f;
+    constexpr float kColumnDrop   = 0.05f;
+    constexpr int kRowsPerColumn  = 4;
+
+    /* cmp w8, #2 -> cmp w8, #6 in Hud's all-panels function (unrolled over 6 panels). */
+    constexpr ptrdiff_t kAllPanelsSlotChecks[] = {
+        0x1b639c, 0x1b63a8, 0x1b63b4, 0x1b63c0, 0x1b63cc, 0x1b63d8,
+        0x1b6408, 0x1b6420, 0x1b6438, 0x1b6450, 0x1b6468,
+    };
+    constexpr u32 kCmpW8_2 = 0x7100091f;
+    constexpr u32 kCmpW8_6 = 0x7100191f;
+    constexpr u32 kCmpW2_3 = 0x71000c5f;
+    constexpr u32 kCmpW2_6 = 0x7100185f;
+
+    /* Instruction words that must match game v262144 before anything is touched. */
     struct Signature {
         ptrdiff_t offset;
         u32 insn;
@@ -50,12 +117,27 @@ namespace dsts {
         { 0x7d7034, 0xb900e401 }, /* BattleArea::Setup: str w1, [x0, #0xe4] */
         { 0x7d80f4, 0x9400015d }, /* BattleArea::Setup: bl Refresh */
         { 0x7d7fc4, 0x9105027b }, /* BattleArea::Setup: add x27, x19, #0x140 */
+        { 0x7d806c, 0xb9402795 }, /* BattleArea::Setup: ldr w21, [x28, #0x24] (special unit) */
         { 0x7d593c, 0xa9be7bfd }, /* BattleArea ctor */
+        { 0x7d8668, 0xd10143ff }, /* BattleArea::Refresh */
         { 0x1b5290, 0xd10203ff }, /* Hud::LayoutPanels: sub sp, sp, #0x80 */
         { 0x1b52c8, 0xf9405508 }, /* Hud::LayoutPanels: ldr x8, [x8, #0xa8] */
+        { 0x1b4c1c, 0xa9be7bfd }, /* Hud::IsLayoutReady */
+        { 0x1b3b28, 0xa9bd7bfd }, /* Panel::Attach */
+        { 0xa8cd10, 0xa9bf7bfd }, /* Layout::FindPane */
+        { 0xa8d060, 0xa9bb7bfd }, /* Layout::SetPaneOffset */
+        { 0xb00e20, 0xb40001a0 }, /* NameHash: cbz x0 */
         { 0x5674a0, 0xa9be7bfd }, /* GetPlayerPartyUnit */
         { 0x5674f4, 0x71000a7f }, /* GetPlayerPartyUnit: cmp w19, #2 */
+        { 0x5673a0, 0xa9be7bfd }, /* GetPlayerActiveUnit */
+        { 0x525f94, 0xa9be7bfd }, /* GetGame */
+        { 0x526870, 0xf9404000 }, /* Game::GetBattleInfo: ldr x0, [x0, #0x80] */
         { 0x5dfd9c, 0xb4000120 }, /* IsValid: cbz x0 */
+        { 0x1b65e0, 0x7100143f }, /* Hud::SetPanelSlot: cmp w1, #5 */
+        { 0x1b65e8, kCmpW2_3 },   /* Hud::SetPanelSlot: cmp w2, #3 */
+        { 0x1b639c, kCmpW8_2 }, { 0x1b63a8, kCmpW8_2 }, { 0x1b63b4, kCmpW8_2 }, { 0x1b63c0, kCmpW8_2 },
+        { 0x1b63cc, kCmpW8_2 }, { 0x1b63d8, kCmpW8_2 }, { 0x1b6408, kCmpW8_2 }, { 0x1b6420, kCmpW8_2 },
+        { 0x1b6438, kCmpW8_2 }, { 0x1b6450, kCmpW8_2 }, { 0x1b6468, kCmpW8_2 },
     };
 
     /* ------------------------------------------------------------------ */
@@ -86,7 +168,7 @@ namespace dsts {
         }
         const Signature& sig = kSignatures[g_SigFailIndex];
         return std::snprintf(out, size,
-                             "%s\nmain base = %p\nsignatures: MISMATCH #%d at main+0x%lx found=%08x expected=%08x -> hooks NOT installed\nsd mount: ok (failed tries before: %d, last rc=0x%x)\n",
+                             "%s\nmain base = %p\nsignatures: MISMATCH #%d at main+0x%lx found=%08x expected=%08x -> nothing installed\nsd mount: ok (failed tries before: %d, last rc=0x%x)\n",
                              kVersionText, base, g_SigFailIndex, static_cast<unsigned long>(sig.offset),
                              static_cast<unsigned>(g_SigFound), static_cast<unsigned>(sig.insn),
                              g_MountFailures, static_cast<unsigned>(g_LastMountRc));
@@ -188,9 +270,25 @@ namespace dsts {
         return value;
     }
 
+    template<typename T>
+    void Write(void* base, size_t offset, T value) {
+        std::memcpy(static_cast<u8*>(base) + offset, &value, sizeof(T));
+    }
+
+    template<typename Fn>
+    Fn GameFn(ptrdiff_t offset) {
+        return reinterpret_cast<Fn>(exl::util::modules::GetTargetOffset(offset));
+    }
+
     bool UnitIsValid(void* unit) {
-        using Fn = bool (*)(void*);
-        return reinterpret_cast<Fn>(exl::util::modules::GetTargetOffset(off::UnitIsValid))(unit);
+        return GameFn<bool (*)(void*)>(off::UnitIsValid)(unit);
+    }
+
+    void* ActiveSlot(void* area, int i) { return Read<void*>(area, kAreaActive + static_cast<size_t>(i) * 8); }
+    void* ReserveSlot(void* area, int i) { return Read<void*>(area, kAreaReserve + static_cast<size_t>(i) * 8); }
+
+    u8* HudPanel(void* hud, int i) {
+        return static_cast<u8*>(hud) + (i < kHudPartyPanels ? kHudPanels + static_cast<size_t>(i) * kHudPanelStride : kHudGuestPanel);
     }
 
     bool CheckSignatures() {
@@ -222,35 +320,243 @@ namespace dsts {
     }
 
     void AddArea(LogBuilder& log, const char* when, void* area) {
-        log.Add("[%s] area=%p side=%d mode=%d", when, area,
-                static_cast<int>(Read<s32>(area, 0xdc)),
-                static_cast<int>(Read<s32>(area, 0xe4)));
-        for (int i = 0; i < 7; i++)
-            AddUnit(log, "active", i, Read<void*>(area, 0x108 + static_cast<size_t>(i) * 8));
-        for (int i = 0; i < 3; i++)
-            AddUnit(log, "reserve", i, Read<void*>(area, 0x140 + static_cast<size_t>(i) * 8));
+        log.Add("[%s] area=%p side=%d encount=%d", when, area,
+                static_cast<int>(Read<s32>(area, kAreaSide)),
+                static_cast<int>(Read<s32>(area, kAreaEncount)));
+        for (int i = 0; i < kActiveSlots; i++)
+            AddUnit(log, "active", i, ActiveSlot(area, i));
+        for (int i = 0; i < kReserveSlots; i++)
+            AddUnit(log, "reserve", i, ReserveSlot(area, i));
         for (int i = 0; i < 4; i++)
-            AddUnit(log, "special", i, Read<void*>(area, 0x158 + static_cast<size_t>(i) * 8));
+            AddUnit(log, "special", i, Read<void*>(area, kAreaSpecial + static_cast<size_t>(i) * 8));
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Promotion of standby units                                          */
+    /* ------------------------------------------------------------------ */
+
+    /* Set while BattleArea::Setup runs; Refresh is called once at its end. */
+    void* g_SetupArea = nullptr;
+    bool g_SetupPromoted = false;
+
+    /* Party index 3 + k -> unit that was moved out of standby slot k. */
+    struct Promotion {
+        void* unit;
+        u32 uid;
+        u32 species;
+    };
+    Promotion g_Promoted[kReserveSlots] = {};
+
+    void TryPromote(void* area, LogBuilder& log) {
+        const s32 side = Read<s32>(area, kAreaSide);
+        const s32 encount = Read<s32>(area, kAreaEncount);
+        if (side != 0)
+            return;
+        if (encount == -1) {
+            log.Add("promote: skipped (setup without encount group)");
+            return;
+        }
+
+        void* game = GameFn<void* (*)()>(off::GameSingleton)();
+        void* info = game != nullptr ? Read<void*>(game, kGameBattleInfo) : nullptr;
+        const s32 special = info != nullptr ? Read<s32>(info, kInfoSpecialUnit) : -1;
+        if (special != -1 && special != 0) {
+            log.Add("promote: skipped (battle with fixed unit %d)", static_cast<int>(special));
+            return;
+        }
+
+        /* Same rule as PC hook #000: each valid standby unit goes to the first
+           active slot that does not hold a valid unit, the two are swapped. */
+        Promotion promoted[kReserveSlots] = {};
+        int next = 0;
+        int moved = 0;
+        for (int k = 0; k < kReserveSlots; k++) {
+            void* unit = ReserveSlot(area, k);
+            if (unit == nullptr || !UnitIsValid(unit))
+                continue;
+            while (next < kActiveSlots) {
+                void* slot = ActiveSlot(area, next);
+                if (slot == nullptr || !UnitIsValid(slot))
+                    break;
+                next++;
+            }
+            if (next >= kActiveSlots) {
+                log.Add("promote: no free active slot left for reserve[%d]", k);
+                break;
+            }
+            void* displaced = ActiveSlot(area, next);
+            Write<void*>(area, kAreaActive + static_cast<size_t>(next) * 8, unit);
+            Write<void*>(area, kAreaReserve + static_cast<size_t>(k) * 8, displaced);
+            promoted[k] = { unit, Read<u32>(unit, kUnitUid), Read<u32>(unit, kUnitSpecies) };
+            log.Add("promote: reserve[%d] %p -> active[%d]", k, unit, next);
+            next++;
+            moved++;
+        }
+
+        for (int k = 0; k < kReserveSlots; k++)
+            g_Promoted[k] = promoted[k];
+        log.Add("promote: %d unit(s) moved (encount=%d)", moved, static_cast<int>(encount));
+    }
+
+    /* Finds the unit of party index 3 + k among the current player active slots. */
+    void* FindPromotedUnit(int k) {
+        const Promotion& p = g_Promoted[k];
+        if (p.unit == nullptr)
+            return nullptr;
+        auto getActive = GameFn<void* (*)(s32)>(off::GetPlayerActiveUnit);
+        void* byIdentity = nullptr;
+        for (int j = 0; j < kActiveSlots; j++) {
+            void* unit = getActive(j);
+            if (unit == nullptr)
+                continue;
+            if (unit == p.unit)
+                return unit;
+            if (byIdentity == nullptr && Read<s32>(unit, kUnitKind) == 1 && Read<u32>(unit, kUnitUid) == p.uid &&
+                Read<u32>(unit, kUnitSpecies) == p.species)
+                byIdentity = unit;
+        }
+        return byIdentity;
     }
 
     void* g_LastPartyUnit[6] = {};
+
+    /* ------------------------------------------------------------------ */
+    /* HUD layout                                                          */
+    /* ------------------------------------------------------------------ */
+
+    bool g_CustomLayoutActive = false;
+
+    u32 Hash(const char* name) {
+        return GameFn<u32 (*)(const char*)>(off::NameHash)(name);
+    }
+
+    void SetPanelOffset(u8* panel, u32 paneHash, float x, float y) {
+        void* layout = Read<void*>(panel, kPanelLayout);
+        if (layout == nullptr)
+            return;
+        alignas(16) float vec[4] = { x, y, 0.0f, 0.0f };
+        GameFn<void (*)(void*, const u32*, const float*)>(off::LayoutSetPaneOffset)(layout, &paneHash, vec);
+    }
+
+    void ResetPanelOffsets(void* hud) {
+        const u32 paneHash = Hash("ui_btl_status_panel");
+        for (int i = 0; i <= kHudPartyPanels; i++)
+            SetPanelOffset(HudPanel(hud, i), paneHash, 0.0f, 0.0f);
+    }
+
+    bool PanelIsShown(const u8* panel) {
+        const s32 state = Read<s32>(panel, kPanelState);
+        return state == 3 || state == 5 || state == 6;
+    }
+
+    /* Returns true if handled here; false means "use the game's own" (count 1-4).
+       The game's own must never run with count >= 5: its anchor table only has
+       entries for 1-4 panels and it would read through a null pointer. */
+    bool LayoutPanelsCustom(void* hud, s32 count, LogBuilder& log) {
+        if (count <= 4)
+            return false;
+        if (!GameFn<bool (*)(void*)>(off::HudLayoutReady)(hud))
+            return true; /* the game does nothing in this case either */
+
+        /* Same selection as the game: shown party panels with a slot, then the guest. */
+        u8* picked[kHudPartyPanels + 1];
+        int n = 0;
+        for (int i = 0; i < kHudPartyPanels && n < count; i++) {
+            u8* panel = HudPanel(hud, i);
+            if (!PanelIsShown(panel) || Read<u8>(panel, kPanelUsed) == 0 || Read<s32>(panel, kPanelSlot) < 0)
+                continue;
+            picked[n++] = panel;
+        }
+        if (n < count && Read<u8>(hud, kHudGuestFlag) != 0)
+            picked[n++] = HudPanel(hud, kHudPartyPanels);
+
+        if (n == 0)
+            return true;
+
+        /* Stable sort by battle slot, like the game. */
+        for (int i = 1; i < n; i++) {
+            u8* cur = picked[i];
+            const s32 slot = Read<s32>(cur, kPanelSlot);
+            int j = i - 1;
+            while (j >= 0 && Read<s32>(picked[j], kPanelSlot) > slot) {
+                picked[j + 1] = picked[j];
+                j--;
+            }
+            picked[j + 1] = cur;
+        }
+
+        void* root = Read<void*>(hud, kHudLayoutRoot);
+        if (root == nullptr)
+            return true;
+        const u32 parentHash = Hash("ui_btl_status_pos");
+        void* parent = GameFn<void* (*)(void*, const u32*)>(off::LayoutFindPane)(root, &parentHash);
+        if (parent == nullptr) {
+            log.Add("  layout: parent pane not found, skipped");
+            return true;
+        }
+
+        const u32 paneHash = Hash("ui_btl_status_panel");
+        auto attach = GameFn<void (*)(void*, void*, const char*)>(off::HudAttachPanel);
+        for (int i = 0; i < n; i++) {
+            const int column = i >= kRowsPerColumn ? 1 : 0;
+            const int row = column != 0 ? i - kRowsPerColumn : i;
+            const float x = kColumnX[column];
+            const float y = kRowTop - static_cast<float>(row) * kRowSpacing - static_cast<float>(column) * kColumnDrop;
+            attach(picked[i], parent, "status_pos00_00");
+            SetPanelOffset(picked[i], paneHash, x, y);
+            log.Add("  layout: slot %d -> column %d row %d", static_cast<int>(Read<s32>(picked[i], kPanelSlot)), column, row);
+        }
+        g_CustomLayoutActive = true;
+        return true;
+    }
+
+    void ApplyCodePatches() {
+        exl::patch::CodePatcher patcher(static_cast<uintptr_t>(off::PanelSlotLimit));
+        patcher.Write<u32>(kCmpW2_6);
+        for (const ptrdiff_t site : kAllPanelsSlotChecks) {
+            patcher.Seek(static_cast<uintptr_t>(site));
+            patcher.Write<u32>(kCmpW8_6);
+        }
+    }
 }
 
 /* ---------------------------------------------------------------------- */
-/* Hooks (observe only)                                                    */
+/* Hooks                                                                   */
 /* ---------------------------------------------------------------------- */
 
 HOOK_DEFINE_TRAMPOLINE(BattleAreaSetupHook) {
-    static void Callback(void* area, s32 mode) {
+    static void Callback(void* area, s32 encount) {
         dsts::LogBuilder log;
-        log.Add("== BattleArea::Setup enter: area=%p mode=%d side=%d", area,
-                static_cast<int>(mode), static_cast<int>(dsts::Read<s32>(area, 0xdc)));
+        log.Add("== BattleArea::Setup enter: area=%p encount=%d side=%d", area,
+                static_cast<int>(encount), static_cast<int>(dsts::Read<s32>(area, dsts::kAreaSide)));
         log.Flush();
 
-        Orig(area, mode);
+        /* A new player-side setup invalidates the previous promotion record. */
+        if (dsts::Read<s32>(area, dsts::kAreaSide) == 0) {
+            for (auto& promoted : dsts::g_Promoted)
+                promoted = {};
+        }
+
+        dsts::g_SetupArea = area;
+        dsts::g_SetupPromoted = false;
+        Orig(area, encount);
+        dsts::g_SetupArea = nullptr;
 
         dsts::AddArea(log, "after Setup", area);
         log.Flush();
+    }
+};
+
+/* Called once at the very end of Setup, before Position (PC hook #000). */
+HOOK_DEFINE_TRAMPOLINE(BattleAreaRefreshHook) {
+    static void Callback(void* area) {
+        if (area == dsts::g_SetupArea && !dsts::g_SetupPromoted) {
+            dsts::g_SetupPromoted = true;
+            dsts::LogBuilder log;
+            dsts::TryPromote(area, log);
+            log.Flush();
+        }
+        Orig(area);
     }
 };
 
@@ -258,22 +564,35 @@ HOOK_DEFINE_TRAMPOLINE(HudLayoutPanelsHook) {
     static void Callback(void* hud, s32 count) {
         dsts::LogBuilder log;
         log.Add("== Hud::LayoutPanels: hud=%p count=%d guestFlag=%u", hud, static_cast<int>(count),
-                static_cast<unsigned>(dsts::Read<u8>(hud, 0x19a8)));
-        for (int i = 0; i < 7; i++) {
-            const size_t base = (i < 6) ? (0x50 + static_cast<size_t>(i) * 0x3a0) : 0x1610;
-            log.Add("  panel[%d] used=%u slot=%d", i,
-                    static_cast<unsigned>(dsts::Read<u8>(hud, base + 0x398)),
-                    static_cast<int>(dsts::Read<s32>(hud, base + 0x39c)));
+                static_cast<unsigned>(dsts::Read<u8>(hud, dsts::kHudGuestFlag)));
+        for (int i = 0; i <= dsts::kHudPartyPanels; i++) {
+            const u8* panel = dsts::HudPanel(hud, i);
+            log.Add("  panel[%d] used=%u slot=%d state=%d", i,
+                    static_cast<unsigned>(dsts::Read<u8>(panel, dsts::kPanelUsed)),
+                    static_cast<int>(dsts::Read<s32>(panel, dsts::kPanelSlot)),
+                    static_cast<int>(dsts::Read<s32>(panel, dsts::kPanelState)));
+        }
+
+        if (!dsts::LayoutPanelsCustom(hud, count, log)) {
+            /* Up to 4 panels: the game's own anchors. Undo our offsets first. */
+            if (dsts::g_CustomLayoutActive) {
+                dsts::ResetPanelOffsets(hud);
+                dsts::g_CustomLayoutActive = false;
+            }
+            log.Flush();
+            Orig(hud, count);
+            return;
         }
         log.Flush();
-
-        Orig(hud, count);
     }
 };
 
 HOOK_DEFINE_TRAMPOLINE(GetPlayerPartyUnitHook) {
     static void* Callback(s32 index) {
         void* unit = Orig(index);
+        if (unit == nullptr && index >= 3 && index <= 5)
+            unit = dsts::FindPromotedUnit(index - 3);
+
         if (index >= 0 && index < 6 && dsts::g_LastPartyUnit[index] != unit) {
             dsts::g_LastPartyUnit[index] = unit;
             dsts::LogBuilder log;
@@ -304,11 +623,13 @@ extern "C" void exl_main(void* x0, void* x1) {
     /* Always installed, so the log also appears when the signature check fails. */
     MountRomHook::InstallAtFuncPtr(nn::fs::MountRom);
 
-    /* Refuse to touch anything unless this is exactly game v262144. */
+    /* Refuse to touch the game unless this is exactly v262144. */
     if (!dsts::CheckSignatures())
         return;
 
+    dsts::ApplyCodePatches();
     BattleAreaSetupHook::InstallAtOffset(dsts::off::BattleAreaSetup);
+    BattleAreaRefreshHook::InstallAtOffset(dsts::off::BattleAreaRefresh);
     HudLayoutPanelsHook::InstallAtOffset(dsts::off::HudLayoutPanels);
     GetPlayerPartyUnitHook::InstallAtOffset(dsts::off::GetPlayerPartyUnit);
     dsts::g_HooksInstalled = true;
