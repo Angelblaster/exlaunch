@@ -8,7 +8,7 @@
 
 /*
  * DSTS Six Battle - Nintendo Switch port
- * Test build v0.6 (diagnostic)
+ * Test build v0.7
  *
  * Target: Digimon Story Time Stranger (Switch) v262144
  *         main build ID 135C83CDEA06AEC2D858E1BC7D53D72F7257166C
@@ -49,6 +49,15 @@
  *       index >= 3 (0x507a3c / 0x50c658). The callers that show up when the
  *       info screen opens are the ones to fix. Nothing else changes.
  *
+ * v0.7 (v0.6 log): the info screen opener 0x80a774 does
+ *       slot = GetSlotIndex(unit); entry = Party::EntryAt(party, slot), so a
+ *       promoted unit (slot 4..6 behind the guest) read party member slot
+ *       (the next one), and slot 6 returned null: the screen never opened
+ *       and input stayed locked. That one caller now gets the party index
+ *       (3..5). No other GetSlotIndex call site feeds a party lookup, and the
+ *       HUD, turn and AI callers keep the slot (their arrays cover slots 0..6,
+ *       which enemy sides use in the base game). Diagnostics stay on.
+ *
  * Everything is still written to sd:/dsts_six_battle_log.txt.
  */
 
@@ -60,7 +69,7 @@ namespace nn::fs {
 
 namespace dsts {
 
-    constexpr const char* kVersionText = "DSTS Six Battle test v0.6 diag (game v262144)";
+    constexpr const char* kVersionText = "DSTS Six Battle test v0.7 (game v262144)";
     constexpr const char* kLogPath = "sd:/dsts_six_battle_log.txt";
 
     namespace off {
@@ -80,6 +89,7 @@ namespace dsts {
         constexpr ptrdiff_t UnitSlotIndex       = 0x5d93f4; /* int GetSlotIndex(Unit*): active index, standby index + 3 */
         constexpr ptrdiff_t PartyEntryAt        = 0x507a3c; /* Entry* Party::EntryAt(Party*, int) */
         constexpr ptrdiff_t PartyMemberAt       = 0x50c658; /* Entry* Party::MemberAt(Party*, int) */
+        constexpr ptrdiff_t InfoScreenSlotRet   = 0x80a7a8; /* battle info screen: return from GetSlotIndex */
         constexpr ptrdiff_t PanelSlotLimit      = 0x1b65e8; /* Hud::SetPanelSlot: cmp w2, #3 */
     }
 
@@ -178,6 +188,8 @@ namespace dsts {
         { 0x5d9070, 0x940000e1 }, /* Unit HUD update: bl GetSlotIndex (-> SetPanelSlot) */
         { 0x507a3c, 0x37f80161 }, /* Party::EntryAt: tbnz w1, #31 */
         { 0x50c658, 0x37f80161 }, /* Party::MemberAt: tbnz w1, #31 */
+        { 0x80a7a4, 0x97f73b14 }, /* battle info screen: bl GetSlotIndex */
+        { 0x80a7c0, 0x97f3f49f }, /* battle info screen: bl Party::EntryAt(party, slot) */
         { 0x1b65e0, 0x7100143f }, /* Hud::SetPanelSlot: cmp w1, #5 */
         { 0x1b65e8, kCmpW2_3 },   /* Hud::SetPanelSlot: cmp w2, #3 */
         { 0x1b639c, kCmpW8_2 }, { 0x1b63a8, kCmpW8_2 }, { 0x1b63b4, kCmpW8_2 }, { 0x1b63c0, kCmpW8_2 },
@@ -780,7 +792,23 @@ HOOK_DEFINE_TRAMPOLINE(GetSlotIndexHook) {
         const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
         const s32 slot = Orig(unit);
         const int k = dsts::PromotedIndexOf(unit);
-        if (k >= 0 && dsts::FirstTime(1, caller, k, slot)) {
+        if (k < 0)
+            return slot;
+
+        /* The battle info screen uses this value as the party index. A promoted
+           unit sits behind the guest in the active list, so its slot is one
+           higher than its party index: give that caller the party index. */
+        if (caller == exl::util::modules::GetTargetOffset(dsts::off::InfoScreenSlotRet)) {
+            const s32 partyIndex = 3 + k;
+            if (dsts::FirstTime(4, caller, k, slot)) {
+                dsts::LogLine("[%lu ms] fix info screen: promoted party %d -> party index %d (slot %d)",
+                              static_cast<unsigned long>(dsts::NowMs()), static_cast<int>(partyIndex), static_cast<int>(partyIndex),
+                              static_cast<int>(slot));
+            }
+            return partyIndex;
+        }
+
+        if (dsts::FirstTime(1, caller, k, slot)) {
             dsts::LogLine("[%lu ms] diag GetSlotIndex: promoted party %d -> slot %d, caller main+0x%lx",
                           static_cast<unsigned long>(dsts::NowMs()), 3 + k, static_cast<int>(slot), dsts::MainOffset(caller));
         }
