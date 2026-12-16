@@ -60,6 +60,7 @@
 ## 주의
 
 - 테스트 전에 **세이브를 백업**하세요 (JKSV 등).
+- **게임을 업데이트하기 전에는 `exefs` 폴더를 지워 주세요.** 플러그인(subsdk9)은 다른 버전에서 아무것도 바꾸지 않지만, `main.npdm`은 버전과 상관없이 게임 원래 파일 대신 쓰여요. v262144용 파일이 새 버전의 권한·설정과 맞지 않으면 실행이 안 되거나 튕길 수 있어요. 새 버전에서는 원본 `main.npdm`으로 다시 만들어야 해요(`npdm/main.npdm.b64`).
 - 게임이 부팅 중에 멈추거나 오류가 나면 위의 `exefs` 폴더를 지우고, `atmosphere/crash_reports`의 최신 로그를 알려주세요.
 - `main.npdm`은 원본 게임 파일에서 아래 두 가지만 추가한 버전이에요 (`tools/patch_npdm.py`).
   - `svcMapProcessMemory`, `svcUnmapProcessMemory` (exlaunch가 코드 영역을 고칠 때 필요)
