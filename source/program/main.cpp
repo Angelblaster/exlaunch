@@ -8,7 +8,7 @@
 
 /*
  * DSTS Six Battle - Nintendo Switch port
- * Test build v0.10
+ * Release candidate v1.0-rc1
  *
  * Target: Digimon Story Time Stranger (Switch) v262144
  *         main build ID 135C83CDEA06AEC2D858E1BC7D53D72F7257166C
@@ -93,6 +93,11 @@
  *       the base game layout (3 + guest + story units, standby members in
  *       standby), so Change and everything else behave as in the base game.
  *
+ * v1.0-rc1: quiet log. The pure diagnostic hooks (Party::EntryAt/MemberAt)
+ *       are gone; the log keeps the boot report, one line per battle and what
+ *       the mod changes during a battle. The full trace of the test builds
+ *       comes back when sd:/dsts_six_battle_verbose.txt exists at boot.
+ *
  * Everything is still written to sd:/dsts_six_battle_log.txt.
  */
 
@@ -104,8 +109,10 @@ namespace nn::fs {
 
 namespace dsts {
 
-    constexpr const char* kVersionText = "DSTS Six Battle test v0.10 (game v262144)";
+    constexpr const char* kVersionText = "DSTS Six Battle v1.0-rc1 (game v262144)";
     constexpr const char* kLogPath = "sd:/dsts_six_battle_log.txt";
+    /* If this file exists at boot, the log keeps the full test-build trace. */
+    constexpr const char* kVerbosePath = "sd:/dsts_six_battle_verbose.txt";
 
     namespace off {
         constexpr ptrdiff_t BattleAreaSetup     = 0x7d7010; /* void BattleArea::Setup(BattleArea*, int encountGroupId) */
@@ -122,8 +129,6 @@ namespace dsts {
         constexpr ptrdiff_t GameSingleton       = 0x525f94; /* Game* GetGame(); battle start info at +0x80 */
         constexpr ptrdiff_t UnitIsValid         = 0x5dfd9c; /* bool IsValid(Unit*) */
         constexpr ptrdiff_t UnitSlotIndex       = 0x5d93f4; /* int GetSlotIndex(Unit*): active index, standby index + 3 */
-        constexpr ptrdiff_t PartyEntryAt        = 0x507a3c; /* Entry* Party::EntryAt(Party*, int) */
-        constexpr ptrdiff_t PartyMemberAt       = 0x50c658; /* Entry* Party::MemberAt(Party*, int) */
         constexpr ptrdiff_t InfoScreenSlotRet   = 0x80a7a8; /* battle info screen: return from GetSlotIndex */
         constexpr ptrdiff_t PartySyncSlotRet    = 0x597d04; /* party list re-sort after Change: return from GetSlotIndex */
         constexpr ptrdiff_t BattleAreaPlaceUnit = 0x7d9fb0; /* void BattleArea::PlaceUnit(BattleArea*, const PlaceRequest*) */
@@ -236,8 +241,6 @@ namespace dsts {
         { 0x5dfd9c, 0xb4000120 }, /* IsValid: cbz x0 */
         { 0x5d93f4, 0xa9bd7bfd }, /* GetSlotIndex */
         { 0x5d9070, 0x940000e1 }, /* Unit HUD update: bl GetSlotIndex (-> SetPanelSlot) */
-        { 0x507a3c, 0x37f80161 }, /* Party::EntryAt: tbnz w1, #31 */
-        { 0x50c658, 0x37f80161 }, /* Party::MemberAt: tbnz w1, #31 */
         { 0x80a7a4, 0x97f73b14 }, /* battle info screen: bl GetSlotIndex */
         { 0x80a7c0, 0x97f3f49f }, /* battle info screen: bl Party::EntryAt(party, slot) */
         { 0x597cf8, 0xb9400515 }, /* party re-sort: ldr w21, [x8, #4] (entry position) */
@@ -273,6 +276,7 @@ namespace dsts {
     /* ------------------------------------------------------------------ */
 
     std::atomic_flag g_LogLock; /* C++20: default-constructed clear. */
+    bool g_Verbose = false;     /* set when the SD card is first opened */
     bool g_SdReady = false;
     bool g_SdBroken = false;
     int g_MountFailures = 0;
@@ -290,9 +294,10 @@ namespace dsts {
         const void* base = reinterpret_cast<const void*>(exl::util::modules::GetTargetStart());
         if (g_SigFailIndex < 0) {
             return std::snprintf(out, size,
-                                 "%s\nmain base = %p\nsignatures: OK (%d/%d), hooks installed=%d\nsd mount: ok (failed tries before: %d, last rc=0x%x)\n",
+                                 "%s\nmain base = %p\nsignatures: OK (%d/%d), hooks installed=%d\nsd mount: ok (failed tries before: %d, last rc=0x%x)\nlog: %s\n",
                                  kVersionText, base, kSignatureCount, kSignatureCount, g_HooksInstalled ? 1 : 0,
-                                 g_MountFailures, static_cast<unsigned>(g_LastMountRc));
+                                 g_MountFailures, static_cast<unsigned>(g_LastMountRc),
+                                 g_Verbose ? "verbose (dsts_six_battle_verbose.txt found)" : "normal");
         }
         const Signature& sig = kSignatures[g_SigFailIndex];
         return std::snprintf(out, size,
@@ -334,6 +339,11 @@ namespace dsts {
                 /* Start a fresh log every time the game boots. */
                 nn::fs::DeleteFile(kLogPath);
                 nn::fs::CreateFile(kLogPath, 0);
+                nn::fs::FileHandle flag;
+                if (nn::fs::OpenFile(&flag, kVerbosePath, nn::fs::OpenMode_Read) == 0) {
+                    g_Verbose = true;
+                    nn::fs::CloseFile(flag);
+                }
                 g_SdReady = true;
                 first = true;
             }
@@ -424,6 +434,12 @@ namespace dsts {
     template<typename Fn>
     Fn GameFn(ptrdiff_t offset) {
         return reinterpret_cast<Fn>(exl::util::modules::GetTargetOffset(offset));
+    }
+
+    u64 NowMs() {
+        u64 ticks;
+        asm volatile("mrs %0, cntpct_el0" : "=r"(ticks)); /* 19.2 MHz */
+        return ticks / 19200;
     }
 
     bool UnitIsValid(void* unit) {
@@ -534,7 +550,8 @@ namespace dsts {
         if (side != 0)
             return 0;
         if (encount == -1) {
-            log.Add("promote (%s): skipped (setup without encount group)", path);
+            if (g_Verbose)
+                log.Add("promote (%s): skipped (setup without encount group)", path);
             return 0;
         }
 
@@ -567,14 +584,16 @@ namespace dsts {
             Write<void*>(area, kAreaActive + static_cast<size_t>(next) * 8, unit);
             Write<void*>(area, kAreaReserve + static_cast<size_t>(k) * 8, displaced);
             promoted[k] = { unit, Read<u32>(unit, kUnitUid), Read<u32>(unit, kUnitSpecies) };
-            log.Add("promote: reserve[%d] %p -> active[%d]", k, unit, next);
+            if (g_Verbose)
+                log.Add("promote: reserve[%d] %p -> active[%d]", k, unit, next);
             next++;
             moved++;
         }
 
         for (int k = 0; k < kReserveSlots; k++)
             g_Promoted[k] = promoted[k];
-        log.Add("promote (%s): %d unit(s) moved (encount=%d)", path, moved, static_cast<int>(encount));
+        log.Add("[%lu ms] battle %d: %d standby Digimon join the battle", static_cast<unsigned long>(NowMs()),
+                static_cast<int>(encount), moved);
         return moved;
     }
 
@@ -621,20 +640,6 @@ namespace dsts {
                 return k;
         }
         return -1;
-    }
-
-    bool AnyPromoted() {
-        for (const auto& promoted : g_Promoted) {
-            if (promoted.unit != nullptr)
-                return true;
-        }
-        return false;
-    }
-
-    u64 NowMs() {
-        u64 ticks;
-        asm volatile("mrs %0, cntpct_el0" : "=r"(ticks)); /* 19.2 MHz */
-        return ticks / 19200;
     }
 
     unsigned long MainOffset(uintptr_t addr) {
@@ -804,7 +809,7 @@ namespace dsts {
         const u32 parentHash = Hash("ui_btl_status_pos");
         void* parent = GameFn<void* (*)(void*, const u32*)>(off::LayoutFindPane)(root, &parentHash);
         if (parent == nullptr) {
-            log.Add("  layout: parent pane not found, skipped");
+            LogLine("hud: layout parent pane not found, panels left where the game put them");
             return true;
         }
 
@@ -844,9 +849,11 @@ namespace dsts {
 HOOK_DEFINE_TRAMPOLINE(BattleAreaSetupHook) {
     static void Callback(void* area, s32 encount) {
         dsts::LogBuilder log;
-        log.Add("== BattleArea::Setup enter: area=%p encount=%d side=%d", area,
-                static_cast<int>(encount), static_cast<int>(dsts::Read<s32>(area, dsts::kAreaSide)));
-        log.Flush();
+        if (dsts::g_Verbose) {
+            log.Add("== BattleArea::Setup enter: area=%p encount=%d side=%d", area,
+                    static_cast<int>(encount), static_cast<int>(dsts::Read<s32>(area, dsts::kAreaSide)));
+            log.Flush();
+        }
 
         /* A new player-side setup invalidates the previous promotion record. */
         if (dsts::Read<s32>(area, dsts::kAreaSide) == 0) {
@@ -856,8 +863,10 @@ HOOK_DEFINE_TRAMPOLINE(BattleAreaSetupHook) {
 
         if (dsts::ShouldForceFullSetup(area, encount)) {
             dsts::Write<u8>(area, dsts::kAreaFlagCopy, 2);
-            log.Add("force full setup: standby units present on a built area");
-            log.Flush();
+            if (dsts::g_Verbose) {
+                log.Add("force full setup: standby units present on a built area");
+                log.Flush();
+            }
         }
 
         dsts::g_SetupArea = area;
@@ -865,11 +874,12 @@ HOOK_DEFINE_TRAMPOLINE(BattleAreaSetupHook) {
         Orig(area, encount);
         dsts::g_SetupArea = nullptr;
 
-        if (!dsts::g_SetupRefreshSeen)
-            log.Add("light setup (kept units, no promotion here)");
-
-        dsts::AddArea(log, "after Setup", area);
-        log.Flush();
+        if (dsts::g_Verbose) {
+            if (!dsts::g_SetupRefreshSeen)
+                log.Add("light setup (kept units, no promotion here)");
+            dsts::AddArea(log, "after Setup", area);
+            log.Flush();
+        }
     }
 };
 
@@ -918,7 +928,7 @@ namespace dsts {
 
 HOOK_DEFINE_TRAMPOLINE(HudLayoutPanelsHook) {
     static void Callback(void* hud, s32 count) {
-        const bool changed = dsts::HudChanged(hud, count);
+        const bool changed = dsts::g_Verbose && dsts::HudChanged(hud, count);
         dsts::LogBuilder log;
         log.Add("== Hud::LayoutPanels: hud=%p count=%d guestFlag=%u", hud, static_cast<int>(count),
                 static_cast<unsigned>(dsts::Read<u8>(hud, dsts::kHudGuestFlag)));
@@ -965,10 +975,12 @@ HOOK_DEFINE_TRAMPOLINE(BattleAreaPlaceUnitHook) {
         dsts::AddUnitBrief(newDesc, sizeof(newDesc), incoming);
         dsts::AddUnitBrief(oldDesc, sizeof(oldDesc), current);
         dsts::LogBuilder log;
-        log.Add("[%lu ms] == place: type=%d index=%d new=%s old=%s inherit=%u keep=%u caller=main+0x%lx",
-                static_cast<unsigned long>(dsts::NowMs()), static_cast<int>(type), static_cast<int>(index), newDesc, oldDesc,
-                static_cast<unsigned>(inherit), static_cast<unsigned>(dsts::Read<u8>(req, dsts::kReqKeepOld)),
-                dsts::MainOffset(caller));
+        if (dsts::g_Verbose) {
+            log.Add("[%lu ms] == place: type=%d index=%d new=%s old=%s inherit=%u keep=%u caller=main+0x%lx",
+                    static_cast<unsigned long>(dsts::NowMs()), static_cast<int>(type), static_cast<int>(index), newDesc, oldDesc,
+                    static_cast<unsigned>(inherit), static_cast<unsigned>(dsts::Read<u8>(req, dsts::kReqKeepOld)),
+                    dsts::MainOffset(caller));
+        }
 
         bool involved = false;
         bool clearedInherit = false;
@@ -978,7 +990,9 @@ HOOK_DEFINE_TRAMPOLINE(BattleAreaPlaceUnitHook) {
                to standby, so the rest of the battle runs on the base game layout
                (the game's Change cannot move a unit in active 5-7). */
             involved = true;
-            log.Add("  story claims active[%d] held by party %d: all promoted units go back to standby", index, 3 + k);
+            log.Add("[%lu ms] story unit (species %x) takes active[%d] held by party %d: all joined standby Digimon go back to standby",
+                    static_cast<unsigned long>(dsts::NowMs()), incoming != nullptr ? static_cast<unsigned>(dsts::Read<u32>(incoming, dsts::kUnitSpecies)) : 0u,
+                    index, 3 + k);
             const bool targetBack = dsts::ReturnToStandby(area, index, k, log);
             for (int j = 0; j < dsts::kReserveSlots; j++) {
                 if (j == k || dsts::g_Promoted[j].unit == nullptr)
@@ -1006,7 +1020,7 @@ HOOK_DEFINE_TRAMPOLINE(BattleAreaPlaceUnitHook) {
 
         if (clearedInherit)
             dsts::Write<u8>(req, dsts::kReqInherit, inherit);
-        if (involved || (type == 1 && index >= 3)) {
+        if (dsts::g_Verbose && (involved || (type == 1 && index >= 3))) {
             dsts::AddArea(log, "after place", area);
             log.Flush();
         }
@@ -1019,7 +1033,7 @@ HOOK_DEFINE_TRAMPOLINE(GetPlayerPartyUnitHook) {
         if (unit == nullptr && index >= 3 && index <= 5)
             unit = dsts::FindPromotedUnit(index - 3);
 
-        if (index >= 0 && index < 6 && dsts::g_LastPartyUnit[index] != unit) {
+        if (dsts::g_Verbose && index >= 0 && index < 6 && dsts::g_LastPartyUnit[index] != unit) {
             dsts::g_LastPartyUnit[index] = unit;
             dsts::LogLine("GetPlayerPartyUnit(%d) -> %p", static_cast<int>(index), unit);
         }
@@ -1027,7 +1041,7 @@ HOOK_DEFINE_TRAMPOLINE(GetPlayerPartyUnitHook) {
     }
 };
 
-/* v0.6 diagnostics: who turns a promoted unit into a slot / party index. */
+/* Slot index of promoted units: party index for the callers that use it as one. */
 HOOK_DEFINE_TRAMPOLINE(GetSlotIndexHook) {
     static s32 Callback(void* unit) {
         const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
@@ -1052,37 +1066,11 @@ HOOK_DEFINE_TRAMPOLINE(GetSlotIndexHook) {
             return partyIndex;
         }
 
-        if (dsts::FirstTime(1, caller, k, slot)) {
+        if (dsts::g_Verbose && dsts::FirstTime(1, caller, k, slot)) {
             dsts::LogLine("[%lu ms] diag GetSlotIndex: promoted party %d -> slot %d, caller main+0x%lx",
                           static_cast<unsigned long>(dsts::NowMs()), 3 + k, static_cast<int>(slot), dsts::MainOffset(caller));
         }
         return slot;
-    }
-};
-
-HOOK_DEFINE_TRAMPOLINE(PartyEntryAtHook) {
-    static void* Callback(void* party, s32 index) {
-        const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-        void* entry = Orig(party, index);
-        /* Party indexes only (3..7): the same accessor also serves longer lists. */
-        if (index >= 3 && index <= 7 && dsts::AnyPromoted() && dsts::FirstTime(2, caller, index, entry != nullptr ? 1 : 0)) {
-            dsts::LogLine("[%lu ms] diag Party::EntryAt(%p, %d) -> %p, caller main+0x%lx",
-                          static_cast<unsigned long>(dsts::NowMs()), party, static_cast<int>(index), entry, dsts::MainOffset(caller));
-        }
-        return entry;
-    }
-};
-
-HOOK_DEFINE_TRAMPOLINE(PartyMemberAtHook) {
-    static void* Callback(void* party, s32 index) {
-        const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-        void* entry = Orig(party, index);
-        /* Party indexes only (3..7): the same accessor also serves longer lists. */
-        if (index >= 3 && index <= 7 && dsts::AnyPromoted() && dsts::FirstTime(3, caller, index, entry != nullptr ? 1 : 0)) {
-            dsts::LogLine("[%lu ms] diag Party::MemberAt(%p, %d) -> %p, caller main+0x%lx",
-                          static_cast<unsigned long>(dsts::NowMs()), party, static_cast<int>(index), entry, dsts::MainOffset(caller));
-        }
-        return entry;
     }
 };
 
@@ -1117,8 +1105,6 @@ extern "C" void exl_main(void* x0, void* x1) {
     GetPlayerPartyUnitHook::InstallAtOffset(dsts::off::GetPlayerPartyUnit);
     BattleAreaPlaceUnitHook::InstallAtOffset(dsts::off::BattleAreaPlaceUnit);
     GetSlotIndexHook::InstallAtOffset(dsts::off::UnitSlotIndex);
-    PartyEntryAtHook::InstallAtOffset(dsts::off::PartyEntryAt);
-    PartyMemberAtHook::InstallAtOffset(dsts::off::PartyMemberAt);
     dsts::g_HooksInstalled = true;
 }
 

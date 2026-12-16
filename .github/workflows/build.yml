@@ -3,6 +3,7 @@ name: Build DSTS Six Battle NX
 on:
   push:
     branches: [ dsts-six-battle ]
+    tags: [ 'v*' ]
   workflow_dispatch:
 
 permissions:
@@ -71,7 +72,7 @@ jobs:
           path: pkg/
 
       - name: Publish dev-latest release
-        if: needs.build.result == 'success'
+        if: needs.build.result == 'success' && github.ref_type != 'tag'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -81,6 +82,19 @@ jobs:
             --prerelease --target "$GITHUB_SHA" \
             --title "DSTS Six Battle NX dev (${GITHUB_SHA::7})" \
             --notes "자동 빌드 ${GITHUB_SHA}. 설치·제거 방법은 dsts-six-battle 브랜치의 README를 확인하세요."
+
+      - name: Publish tagged release
+        if: needs.build.result == 'success' && github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PRE=""
+          case "$GITHUB_REF_NAME" in *-rc*|*-beta*) PRE="--prerelease" ;; esac
+          gh release delete "$GITHUB_REF_NAME" --yes || true
+          gh release create "$GITHUB_REF_NAME" DSTS-SixBattle-NX.zip sha256.txt $PRE \
+            --verify-tag --title "DSTS Six Battle NX $GITHUB_REF_NAME" \
+            --notes-file docs/release-notes.md
 
       - name: Push CI log to ci-logs branch
         if: always()
