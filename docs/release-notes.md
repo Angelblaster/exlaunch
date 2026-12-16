@@ -20,4 +20,4 @@
 
 ### 문제가 생기면
 - SD 카드 루트의 `dsts_six_battle_log.txt`와 `atmosphere/crash_reports`의 최신 파일을 알려 주세요.
-- 자세한 기록이 필요하면 SD 카드 루트에 빈 파일 `dsts_six_battle_verbose.txt`를 만들고 게임을 다시 켜요.
+- 자세한 기록이 필요하면 SD 카드 루트에 빈 파일 `dsts_six_battle_verbose.txt`를 만들고 게임을 다시 켜요. 이 파일은 켜고 끄는 스위치 역할만 해서 비어 있는 채로 두면 되고, 기록은 계속 `dsts_six_battle_log.txt`에 남아요. 로그 맨 위 `log: verbose`로 켜졌는지 확인할 수 있어요. 끄려면 파일을 지우고 게임을 다시 켜요.
