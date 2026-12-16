@@ -109,7 +109,7 @@ namespace nn::fs {
 
 namespace dsts {
 
-    constexpr const char* kVersionText = "DSTS Six Battle v1.0-rc1 (game v262144)";
+    constexpr const char* kVersionText = "DSTS Six Battle v1.0 (game v262144)";
     constexpr const char* kLogPath = "sd:/dsts_six_battle_log.txt";
     /* If this file exists at boot, the log keeps the full test-build trace. */
     constexpr const char* kVerbosePath = "sd:/dsts_six_battle_verbose.txt";
@@ -696,7 +696,7 @@ namespace dsts {
             case 1: return index >= 0 && index < kActiveSlots ? ActiveSlot(area, index) : nullptr;
             case 2: return index >= 0 && index < kReserveSlots ? ReserveSlot(area, index) : nullptr;
             case 3: return index >= 0 && index < 4 ? Read<void*>(area, kAreaSpecial + static_cast<size_t>(index) * 8) : nullptr;
-            default: return nullptr;
+            default: return nullptr; /* 4 (fixed unit, e.g. guest digivolution): left to the game, not resolved */
         }
     }
 
