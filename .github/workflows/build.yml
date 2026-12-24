@@ -1,13 +1,12 @@
-name: Build DSTS Six Battle NX
+name: Build VGDD2 Korean Keyboard
 
 on:
   push:
-    branches: [ dsts-six-battle ]
-    tags: [ 'v*' ]
+    branches: [ vgdd2-ko-keyboard ]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -36,7 +35,6 @@ jobs:
 
   package:
     needs: build
-    if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -44,73 +42,32 @@ jobs:
 
       - name: Download build output
         uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
           name: build-output
           path: out
 
       - name: Assemble SD package
-        if: needs.build.result == 'success'
         shell: bash
         run: |
           set -euo pipefail
-          # Original game main.npdm (v262144) + svcMapProcessMemory/svcUnmapProcessMemory + SD log permission.
-          base64 -d npdm/main.npdm.b64 > /tmp/orig.npdm
-          python3 tools/patch_npdm.py /tmp/orig.npdm /tmp/main.npdm 0x74,0x75 0x4000000000200000
-          EXEFS=pkg/atmosphere/contents/010062E01FE0C000/exefs
+          TID=0100B6F01DAF6000
+          EXEFS="pkg/$TID/exefs"
           mkdir -p "$EXEFS"
           cp out/deploy/subsdk9 "$EXEFS/subsdk9"
-          cp /tmp/main.npdm "$EXEFS/main.npdm"
-          (cd pkg && zip -r ../DSTS-SixBattle-NX.zip atmosphere)
-          sha256sum DSTS-SixBattle-NX.zip "$EXEFS/subsdk9" "$EXEFS/main.npdm" | tee sha256.txt
+          if [ -f npdm/main.npdm.b64 ]; then
+            # Original game main.npdm (ver 1.7.2) + svcMapProcessMemory/svcUnmapProcessMemory,
+            # which exlaunch needs to write its hooks. Every other byte is kept.
+            base64 -d npdm/main.npdm.b64 > /tmp/orig.npdm
+            python3 tools/patch_npdm.py /tmp/orig.npdm "$EXEFS/main.npdm" 0x74,0x75
+          else
+            echo "npdm/main.npdm.b64 is not in the repository yet, so this package has no main.npdm and will not boot as is." | tee pkg/NO_NPDM.txt
+          fi
+          (cd pkg && find . -type f | sort | xargs sha256sum) | tee sha256.txt
 
       - name: Upload SD package
-        if: needs.build.result == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: DSTS-SixBattle-NX
-          path: pkg/
-
-      - name: Publish dev-latest release
-        if: needs.build.result == 'success' && github.ref_type != 'tag'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release delete dev-latest --yes --cleanup-tag || true
-          gh release create dev-latest DSTS-SixBattle-NX.zip sha256.txt \
-            --prerelease --target "$GITHUB_SHA" \
-            --title "DSTS Six Battle NX dev (${GITHUB_SHA::7})" \
-            --notes "자동 빌드 ${GITHUB_SHA}. 설치·제거 방법은 dsts-six-battle 브랜치의 README를 확인하세요."
-
-      - name: Publish tagged release
-        if: needs.build.result == 'success' && github.ref_type == 'tag'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          PRE=""
-          case "$GITHUB_REF_NAME" in *-rc*|*-beta*) PRE="--prerelease" ;; esac
-          gh release delete "$GITHUB_REF_NAME" --yes || true
-          gh release create "$GITHUB_REF_NAME" DSTS-SixBattle-NX.zip sha256.txt $PRE \
-            --verify-tag --title "DSTS Six Battle NX $GITHUB_REF_NAME" \
-            --notes-file docs/release-notes.md
-
-      - name: Push CI log to ci-logs branch
-        if: always()
-        shell: bash
-        run: |
-          mkdir -p /tmp/ci
-          if [ -f out/build.log ]; then cp out/build.log /tmp/ci/build.log; else echo "build.log not available" > /tmp/ci/build.log; fi
-          if [ -f sha256.txt ]; then cp sha256.txt /tmp/ci/sha256.txt; fi
-          printf 'build=%s\nsha=%s\nrun=%s/%s/actions/runs/%s\ntime=%s\n' \
-            "${{ needs.build.result }}" "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$(date -u +%FT%TZ)" \
-            > /tmp/ci/status.txt
-          cd /tmp/ci
-          git init -q
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -q -b ci-logs
-          git add -A
-          git commit -q -m "CI log for ${GITHUB_SHA}"
-          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" ci-logs
+          name: VGDD2-KoreanKeyboard
+          path: |
+            pkg/
+            sha256.txt
