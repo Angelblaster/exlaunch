@@ -1,14 +1,30 @@
-name: Build VGDD2 Korean Keyboard
+name: Build VGDD1 Korean Keyboard
 
 on:
   push:
-    branches: [ vgdd2-ko-keyboard ]
+    branches: [ vgdd1-ko-keyboard ]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Mapping table is up to date
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/gen_hangul_table.py tools/vgdd1_hangul_map.json /tmp/hangul_table.inc
+          cmp /tmp/hangul_table.inc source/program/hangul_table.inc
+
+      - name: Conversion test (host build)
+        run: python3 tools/test_convert.py
+
   build:
     runs-on: ubuntu-latest
     container: devkitpro/devkita64:latest
@@ -34,7 +50,7 @@ jobs:
           if-no-files-found: warn
 
   package:
-    needs: build
+    needs: [ test, build ]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -50,24 +66,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TID=0100B6F01DAF6000
+          TID=0100097016B04000
           EXEFS="pkg/$TID/exefs"
           mkdir -p "$EXEFS"
           cp out/deploy/subsdk9 "$EXEFS/subsdk9"
           if [ -f npdm/main.npdm.b64 ]; then
-            # Original game main.npdm (ver 1.7.2) + svcMapProcessMemory/svcUnmapProcessMemory,
+            # Original game main.npdm (ver 1.7.1) + svcMapProcessMemory/svcUnmapProcessMemory,
             # which exlaunch needs to write its hooks. Every other byte is kept.
             base64 -d npdm/main.npdm.b64 > /tmp/orig.npdm
             python3 tools/patch_npdm.py /tmp/orig.npdm "$EXEFS/main.npdm" 0x74,0x75
           else
-            echo "npdm/main.npdm.b64 is not in the repository yet, so this package has no main.npdm and will not boot as is." | tee pkg/NO_NPDM.txt
+            echo "npdm/main.npdm.b64 is not in the repository, so this package has no main.npdm. Make it from the original game file: python3 tools/patch_npdm.py <original main.npdm> main.npdm 0x74,0x75" | tee pkg/NO_NPDM.txt
           fi
           (cd pkg && find . -type f | sort | xargs sha256sum) | tee sha256.txt
 
       - name: Upload SD package
         uses: actions/upload-artifact@v4
         with:
-          name: VGDD2-KoreanKeyboard
+          name: VGDD1-KoreanKeyboard
           path: |
             pkg/
             sha256.txt

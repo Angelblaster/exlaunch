@@ -2,41 +2,53 @@
 
 #include <cstring>
 
+#include "hangul_convert.hpp"
+
 /*
- * VGDD2 Korean keyboard bridge
+ * VGDD1 Korean keyboard bridge
  *
- * Target: Cardfight!! Vanguard Dear Days 2 (Switch) ver 1.7.2
- *         main build ID 31705D2AA09326B33EED68E95193AA3C92083302
+ * Target: Cardfight!! Vanguard Dear Days (Switch) ver 1.7.1
+ *         main build ID F81EE61AA514F48E8B42D4241586CAAB1E1CF407
  *
- * The unofficial Korean patch draws Hangul glyphs over kanji cells of the game
- * font, so every Korean string in the game data is stored as kanji code points.
- * Text typed on the system keyboard is real Hangul and therefore never matches
- * (card search finds nothing), and the keyboard itself shows the game's guide
- * text as kanji.
+ * The Korean patch draws Hangul glyphs over kanji cells of the game font and
+ * stores its text in the English slot, so every Korean string in the game data
+ * is made of kanji code points. Text typed on the system keyboard is real
+ * Hangul and therefore never matches (card search finds nothing), and the
+ * keyboard itself shows the game's guide text as kanji.
  *
  * This module sits between the game and the system keyboard:
- *   1. Keyboard mode: free-text keyboards use "all languages" (mode 8), so the
- *      Korean layout is available. Same change as the stand-alone IPS patch.
+ *   1. Keyboard mode: with the game language set to English (the slot the
+ *      Korean patch uses), free-text keyboards open as "all languages"
+ *      (mode 8) instead of "Latin only" (mode 4), so the Korean layout is
+ *      available. Japanese is left as it is.
  *   2. Before the keyboard opens: guide text and initial text are converted
  *      from the patch's kanji codes to real Hangul, so they read as Korean.
  *   3. After the keyboard closes: typed Hangul is converted to the patch's
  *      kanji codes, so the game compares it against its own data.
  *
- * Nothing is touched unless the game code matches ver 1.7.2 exactly.
+ * Nothing is touched unless the game code matches ver 1.7.1 exactly.
  */
 
 namespace vgkb {
 
     namespace off {
         /* u32 OpenKeyboard(KeyboardRequest*): the only caller of nn::swkbd::ShowKeyboard. */
-        constexpr ptrdiff_t OpenKeyboard = 0x424b40;
+        constexpr ptrdiff_t OpenKeyboard = 0x3da510;
         /* bl nn::swkbd::MakePreset / bl nn::swkbd::ShowKeyboard inside OpenKeyboard. */
-        constexpr ptrdiff_t CallMakePreset = 0x424b70;
-        constexpr ptrdiff_t CallShowKeyboard = 0x424e08;
-        /* End of the free-text path inside OpenKeyboard: 3 instructions + 2 padding words. */
-        constexpr ptrdiff_t ModeTail = 0x424eac;
+        constexpr ptrdiff_t CallMakePreset = 0x3da540;
+        constexpr ptrdiff_t CallShowKeyboard = 0x3da7a8;
+        /*
+         * Free-text path inside OpenKeyboard. The request carries the game language
+         * (2 = English, 13 = Japanese); a jump table picks the keyboard mode from it.
+         * Every Latin language stores w9, which is loaded here with 4 (Latin only).
+         */
+        constexpr ptrdiff_t LatinMode = 0x3da580;
+        /* str w9, [sp, #0x200]: the jump table target that stores it into the keyboard config. */
+        constexpr ptrdiff_t LatinModeStore = 0x3da81c;
+        /* adrp + ldr that fetch the address of the result holder below. */
+        constexpr ptrdiff_t LoadResultHolder = 0x3da72c;
         /* nn::swkbd::String* (heap object: char16_t* buffer, u64 buffer size in bytes). */
-        constexpr ptrdiff_t ResultHolder = 0x1ab91d0;
+        constexpr ptrdiff_t ResultHolder = 0x2ce8350;
     }
 
     /* KeyboardRequest fields used here (wchar_t strings, 4 bytes per character). */
@@ -44,19 +56,13 @@ namespace vgkb {
     constexpr size_t kReqInitialText = 0x60;
 
     constexpr u32 kInsnOpenKeyboard = 0xA9BD7BFD;     /* stp x29, x30, [sp, #-0x30]! */
-    constexpr u32 kInsnCallMakePreset = 0x9424A540;   /* bl nn::swkbd::MakePreset */
-    constexpr u32 kInsnCallShowKeyboard = 0x9424A4AE; /* bl nn::swkbd::ShowKeyboard */
+    constexpr u32 kInsnCallMakePreset = 0x940AF444;   /* bl nn::swkbd::MakePreset */
+    constexpr u32 kInsnCallShowKeyboard = 0x940AF3BE; /* bl nn::swkbd::ShowKeyboard */
+    constexpr u32 kInsnLatinModeStore = 0xB90203E9;   /* str w9, [sp, #0x200] */
+    constexpr u32 kInsnLoadResultHolder[2] = { 0x900035D4, 0xF9465A94 }; /* adrp x20, 0xa92000; ldr x20, [x20, #0xcb0] */
 
-    constexpr int kTailWords = 5;
-    /* ldr x20, [x19, #0x58]; cbnz x20, 0x424bdc; b 0x424c9c; (padding); (padding) */
-    constexpr u32 kTailOriginal[kTailWords] = { 0xF9402E74, 0xB5FFE974, 0x17FFFF7A, 0x00000000, 0x00000000 };
-    /* mov w8, #8; str w8, [sp, #0x208]; ldr x20, [x19, #0x58]; cbnz x20, 0x424bdc; b 0x424c9c */
-    constexpr u32 kTailPatched[kTailWords] = { 0x52800108, 0xB9020BE8, 0xF9402E74, 0xB5FFE934, 0x17FFFF78 };
-
-    /* Longest text handed to the keyboard that is converted (the game uses far less). */
-    constexpr size_t kMaxText = 1024;
-
-#include "hangul_table.inc"
+    constexpr u32 kInsnLatinModeOriginal = 0x52800089; /* mov w9, #4 (Latin only) */
+    constexpr u32 kInsnLatinModePatched = 0x52800109;  /* mov w9, #8 (all languages) */
 
     u32 ReadInsn(ptrdiff_t offset) {
         u32 insn;
@@ -64,15 +70,7 @@ namespace vgkb {
         return insn;
     }
 
-    bool TailMatches(const u32* words) {
-        for (int i = 0; i < kTailWords; i++) {
-            if (ReadInsn(off::ModeTail + i * 4) != words[i])
-                return false;
-        }
-        return true;
-    }
-
-    /* True only for ver 1.7.2. The mode tail may already carry the IPS patch. */
+    /* True only for ver 1.7.1. The mode instruction may already be patched. */
     bool CheckSignatures() {
         if (ReadInsn(off::OpenKeyboard) != kInsnOpenKeyboard)
             return false;
@@ -80,51 +78,21 @@ namespace vgkb {
             return false;
         if (ReadInsn(off::CallShowKeyboard) != kInsnCallShowKeyboard)
             return false;
-        return TailMatches(kTailOriginal) || TailMatches(kTailPatched);
+        if (ReadInsn(off::LatinModeStore) != kInsnLatinModeStore)
+            return false;
+        if (ReadInsn(off::LoadResultHolder) != kInsnLoadResultHolder[0])
+            return false;
+        if (ReadInsn(off::LoadResultHolder + 4) != kInsnLoadResultHolder[1])
+            return false;
+        const u32 mode = ReadInsn(off::LatinMode);
+        return mode == kInsnLatinModeOriginal || mode == kInsnLatinModePatched;
     }
 
     void ApplyKeyboardModePatch() {
-        if (!TailMatches(kTailOriginal))
-            return; /* Already patched by the IPS. */
-        exl::patch::CodePatcher patcher(static_cast<uintptr_t>(off::ModeTail));
-        for (int i = 0; i < kTailWords; i++)
-            patcher.Write<u32>(kTailPatched[i]);
-    }
-
-    /* Typed Hangul -> code stored in the game data. Anything else is kept. */
-    char16_t HangulToCode(char16_t ch) {
-        if (ch >= 0xAC00 && ch <= 0xD7A3) {
-            const u16 code = kHangulToCode[ch - 0xAC00];
-            if (code != 0)
-                return static_cast<char16_t>(code);
-        }
-        return ch;
-    }
-
-    /* Code stored in the game data -> Hangul shown by the patched font. Anything else is kept. */
-    char32_t CodeToHangul(char32_t ch) {
-        if (ch > 0xFFFF)
-            return ch;
-        size_t lo = 0;
-        size_t hi = sizeof(kCodeToHangul) / sizeof(kCodeToHangul[0]);
-        while (lo < hi) {
-            const size_t mid = (lo + hi) / 2;
-            if (kCodeToHangul[mid].code < ch)
-                lo = mid + 1;
-            else
-                hi = mid;
-        }
-        if (lo < sizeof(kCodeToHangul) / sizeof(kCodeToHangul[0]) && kCodeToHangul[lo].code == ch)
-            return kCodeToHangul[lo].hangul;
-        return ch;
-    }
-
-    /* Copies a game string for the keyboard, with codes turned into Hangul. */
-    void CopyAsHangul(char32_t* dst, const char32_t* src) {
-        size_t i = 0;
-        for (; i < kMaxText && src[i] != 0; i++)
-            dst[i] = CodeToHangul(src[i]);
-        dst[i] = 0;
+        if (ReadInsn(off::LatinMode) != kInsnLatinModeOriginal)
+            return; /* Already patched. */
+        exl::patch::CodePatcher patcher(static_cast<uintptr_t>(off::LatinMode));
+        patcher.Write<u32>(kInsnLatinModePatched);
     }
 
     /* Turns the Hangul of the keyboard result into codes, in place. */
@@ -139,11 +107,7 @@ namespace vgkb {
         std::memcpy(&sizeBytes, static_cast<const u8*>(holder) + 8, sizeof(sizeBytes));
         if (text == nullptr)
             return;
-        size_t limit = static_cast<size_t>(sizeBytes / sizeof(char16_t));
-        if (limit > kMaxText)
-            limit = kMaxText;
-        for (size_t i = 0; i < limit && text[i] != 0; i++)
-            text[i] = HangulToCode(text[i]);
+        ConvertToCodes(text, static_cast<size_t>(sizeBytes / sizeof(char16_t)));
     }
 
     template<typename T>
@@ -192,7 +156,7 @@ extern "C" void exl_main(void* x0, void* x1) {
     /* Setup hooking environment. */
     exl::hook::Initialize();
 
-    /* Refuse to touch the game unless this is exactly ver 1.7.2. */
+    /* Refuse to touch the game unless this is exactly ver 1.7.1. */
     if (!vgkb::CheckSignatures())
         return;
 

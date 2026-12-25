@@ -1,7 +1,8 @@
-# VGDD2 한국어 키보드
+# VGDD1 한국어 키보드
 
-닌텐도 스위치판 **카드파이트!! 뱅가드 디어 데이즈 2**의 비공식 한국어 패치에서 **한글로 검색·입력**이 되게 하는 작업 브랜치예요.
+닌텐도 스위치판 **카드파이트!! 뱅가드 디어 데이즈**(1편)의 한국어 패치에서 **한글로 검색·입력**이 되게 하는 작업 브랜치예요.
 [exlaunch](https://github.com/shadowninja108/exlaunch) 기반의 코드 주입 플러그인(subsdk9)으로 만들어요.
+2편용은 [`vgdd2-ko-keyboard`](https://github.com/Angelblaster/exlaunch/tree/vgdd2-ko-keyboard) 브랜치에 있어요.
 
 ## 왜 필요한가요
 
@@ -10,42 +11,43 @@
 
 ## 하는 일
 
-- **키보드 모드**: 자유 입력 키보드를 "전체 언어"로 열어서 한국어 자판이 나와요. 따로 쓰던 IPS 패치와 같은 변경이라, IPS는 빼도 되고 같이 둬도 돼요.
+- **키보드 모드**: 게임 언어가 영어(한국어 패치가 들어가는 자리)일 때, 자유 입력 키보드를 "라틴 문자 전용" 대신 "전체 언어"로 열어서 한국어 자판이 나와요. 일본어일 때는 원래대로예요.
 - **키보드를 열 때**: 안내 문구와 기존 입력 내용을 한자 코드에서 진짜 한글로 바꿔서 보여 줘요.
 - **키보드를 닫을 때**: 입력한 한글을 패치가 쓰는 한자 코드로 바꿔서 게임에 넘겨요.
 
-숫자·영문 전용 키보드(방 번호 등)는 그대로예요.
+숫자·영숫자 전용 키보드(방 번호 등)는 그대로예요.
 
 ## 대상 버전
 
 | 항목 | 값 |
 |---|---|
-| 게임 | 카드파이트!! 뱅가드 디어 데이즈 2 (스위치) |
-| 타이틀 ID | `0100B6F01DAF6000` |
-| 버전 | ver 1.7.2 |
-| main 빌드 ID | `31705D2AA09326B33EED68E95193AA3C92083302` |
+| 게임 | 카드파이트!! 뱅가드 디어 데이즈 (스위치) |
+| 타이틀 ID | `0100097016B04000` |
+| 버전 | ver 1.7.1 |
+| main 빌드 ID | `F81EE61AA514F48E8B42D4241586CAAB1E1CF407` |
 
-다른 버전에서는 플러그인이 시작할 때 명령어 서명을 확인하고, 하나라도 다르면 **게임을 전혀 건드리지 않아요.**
+다른 버전에서는 플러그인이 시작할 때 명령어 서명 7곳을 확인하고, 하나라도 다르면 **게임을 전혀 건드리지 않아요.**
 
 ## 글자 대응표
 
-`source/program/hangul_table.inc`에 들어 있어요. 원본 `fontL.tpc`와 한국어 패치의 `fontL.tpc`를 칸 단위로 비교해서 뽑았어요.
+`source/program/hangul_table.inc`에 들어 있어요. `tools/vgdd1_hangul_map.json`(한글 → 한자 코드)에서 `tools/gen_hangul_table.py`로 만들어요.
 
-- 바뀐 한자 칸 1,711개가 한글 1,286자에 대응해요.
-- 한글 425자는 한자 두 개에 중복으로 들어 있어요. 입력한 한글은 카드 텍스트에서 더 많이 쓰이는 쪽 코드로 바꿔요.
-- 카드 텍스트에서 두 코드가 모두 쓰이는 글자는 56자예요. 덜 쓰이는 쪽 코드가 들어간 문장(카드 텍스트의 약 1.5%)은 그 글자로 검색하면 빠질 수 있어요. 카드 이름에는 거의 해당이 없어요.
-- 사용 빈도는 스팀판 한국어 패치 1.0의 텍스트로 셌어요.
+- 한글 2,351자(KS X 1001 완성형 2,350자 + 1자)가 한자 코드 하나씩에 1:1로 대응해요.
+- 대응표에 없는 한글은 바꾸지 않고 그대로 넘겨요. 게임 폰트에 없는 글자라 화면에 나오지 않아요.
+- 이 표는 1편 한국어 패치 전용이에요. 2편 한국어 패치와는 한자 배정이 달라요.
 
 ## 설치
 
-1. Actions의 최신 빌드에서 `VGDD2-KoreanKeyboard`를 받아요.
-2. 안에 있는 `0100B6F01DAF6000` 폴더를 SD 카드의 `atmosphere/contents/`에 넣어요. 한국어 패치의 `romfs` 폴더와 나란히 `exefs` 폴더가 생기면 돼요.
-   - `atmosphere/contents/0100B6F01DAF6000/exefs/subsdk9`
-   - `atmosphere/contents/0100B6F01DAF6000/exefs/main.npdm`
+1. Actions의 최신 빌드에서 `VGDD1-KoreanKeyboard`를 받아요. 안에 `0100097016B04000/exefs/subsdk9`가 들어 있어요.
+2. 게임 원본 `main.npdm`(ver 1.7.1)에 권한 두 가지를 더해서 같은 폴더에 넣어요.
+   `python3 tools/patch_npdm.py <원본 main.npdm> main.npdm 0x74,0x75`
+3. `0100097016B04000` 폴더를 SD 카드의 `atmosphere/contents/`에 넣어요. 한국어 패치의 `romfs` 폴더와 나란히 `exefs` 폴더가 생기면 돼요.
+   - `atmosphere/contents/0100097016B04000/exefs/subsdk9`
+   - `atmosphere/contents/0100097016B04000/exefs/main.npdm`
 
 ## 제거
 
-`atmosphere/contents/0100B6F01DAF6000/exefs` 폴더를 지우면 원래대로 돌아와요. 원본 게임 파일은 건드리지 않아요.
+`atmosphere/contents/0100097016B04000/exefs` 폴더를 지우면 원래대로 돌아와요. 원본 게임 파일은 건드리지 않아요.
 
 ## 주의
 
@@ -53,14 +55,14 @@
 - `main.npdm`은 원본 게임 파일에 `svcMapProcessMemory`, `svcUnmapProcessMemory` 두 가지만 추가한 버전이에요 (`tools/patch_npdm.py`). exlaunch가 코드 영역을 고칠 때 필요해요.
 - 게임이 부팅 중에 멈추거나 오류가 나면 위의 `exefs` 폴더를 지우고, `atmosphere/crash_reports`의 최신 로그를 알려주세요.
 
-## 빌드
+## 빌드와 시험
 
-`vgdd2-ko-keyboard` 브랜치에 푸시하면 GitHub Actions(`devkitpro/devkita64`)가 빌드해요.
+`vgdd1-ko-keyboard` 브랜치에 푸시하면 GitHub Actions가 돌아요.
 
-- `build-output`: 빌드 결과(`deploy/`)와 로그예요.
-- `VGDD2-KoreanKeyboard`: SD 카드에 넣을 폴더예요. 원본 `main.npdm`(base64)이 `npdm/main.npdm.b64`에 있어야 `main.npdm`까지 들어가요.
+- `test`: 글자 변환 코드(`source/program/hangul_convert.hpp`)를 PC용으로 컴파일해서 대응표 전체를 양방향으로 시험해요 (`python3 tools/test_convert.py`).
+- `build`: `devkitpro/devkita64`로 플러그인을 빌드해요. 결과(`deploy/`)와 로그가 `build-output`에 들어가요.
+- `package`: SD 카드에 넣을 폴더를 `VGDD1-KoreanKeyboard`로 묶어요. `npdm/main.npdm.b64`(원본 `main.npdm`의 base64)가 저장소에 있으면 `main.npdm`까지 넣고, 없으면 `subsdk9`만 넣어요.
 
 ## 크레딧
 
 - 코드 주입 프레임워크: [exlaunch](https://github.com/shadowninja108/exlaunch) (shadowninja108)
-- 한국어 패치: VGDD2 비공식 한국어 패치 제작자

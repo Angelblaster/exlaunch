@@ -2,7 +2,7 @@
 
 #include "common.hpp"
 
-#define EXL_MODULE_NAME "vgdd2_ko_keyboard"
+#define EXL_MODULE_NAME "vgdd1_ko_keyboard"
 
 #define EXL_DEBUG
 #define EXL_USE_FAKEHEAP
